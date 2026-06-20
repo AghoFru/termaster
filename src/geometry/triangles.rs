@@ -10,9 +10,6 @@ use crate::geometry::framebuffer::FrameBuffer;
 ))]
 use std::arch::x86_64::*;
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-use std::arch::aarch64::*;
-
 pub(super) fn fill_triangle(
     framebuffer: &mut FrameBuffer,
     x0: i32,

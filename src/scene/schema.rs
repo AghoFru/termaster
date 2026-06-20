@@ -1,3 +1,4 @@
+use crate::captions::SceneCaption;
 use crate::geometry::TriangleRenderMode;
 use crate::groups::GroupTransform;
 use crate::world::WorldPos;
@@ -12,99 +13,6 @@ pub struct SceneFile {
     pub lights: Vec<SceneLight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<SceneCaption>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SceneCaption {
-    Text(String),
-    Positioned {
-        text: String,
-        #[serde(default)]
-        anchor: CaptionAnchor,
-        #[serde(default)]
-        offset: CaptionOffset,
-        #[serde(default)]
-        layout: CaptionLayout,
-    },
-}
-
-impl SceneCaption {
-    pub fn positioned(
-        text: impl Into<String>,
-        anchor: CaptionAnchor,
-        offset: CaptionOffset,
-        layout: CaptionLayout,
-    ) -> Self {
-        return Self::Positioned {
-            text: text.into(),
-            anchor,
-            offset,
-            layout,
-        };
-    }
-
-    pub fn text(&self) -> &str {
-        return match self {
-            Self::Text(text) => text,
-            Self::Positioned { text, .. } => text,
-        };
-    }
-
-    pub fn anchor(&self) -> CaptionAnchor {
-        return match self {
-            Self::Text(_) => CaptionAnchor::Bottom,
-            Self::Positioned { anchor, .. } => *anchor,
-        };
-    }
-
-    pub fn offset(&self) -> CaptionOffset {
-        return match self {
-            Self::Text(_) => CaptionOffset::default(),
-            Self::Positioned { offset, .. } => *offset,
-        };
-    }
-
-    pub fn layout(&self) -> CaptionLayout {
-        return match self {
-            Self::Text(_) => CaptionLayout::default(),
-            Self::Positioned { layout, .. } => *layout,
-        };
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub enum CaptionAnchor {
-    Top,
-    Center,
-    Bottom,
-}
-
-impl Default for CaptionAnchor {
-    fn default() -> Self {
-        return Self::Bottom;
-    }
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub struct CaptionOffset {
-    pub x: i32,
-    pub y_height_percent: f32,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub struct CaptionLayout {
-    pub cell_height: f32,
-    pub max_width_percent: f32,
-}
-
-impl Default for CaptionLayout {
-    fn default() -> Self {
-        return Self {
-            cell_height: 2.0,
-            max_width_percent: 0.9,
-        };
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -289,20 +289,33 @@ impl PointPool {
             return;
         }
 
-        for i in 0..self.world_x.len() {
-            let z = self.world_z[i] - camera_pos.z;
+        #[cfg(not(any(
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw"
+            ),
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        {
+            for i in 0..self.world_x.len() {
+                let z = self.world_z[i] - camera_pos.z;
 
-            if z <= NEAR {
-                self.screen_x[i] = 0;
-                self.screen_y[i] = 0;
-                self.visible[i] = HIDDEN;
-                continue;
+                if z <= NEAR {
+                    self.screen_x[i] = 0;
+                    self.screen_y[i] = 0;
+                    self.visible[i] = HIDDEN;
+                    continue;
+                }
+
+                let scale = 1.0 / z;
+                self.screen_x[i] =
+                    ((self.world_x[i] - camera_pos.x) * scale * half_w + half_w) as i32;
+                self.screen_y[i] =
+                    ((camera_pos.y - self.world_y[i]) * scale * half_h + half_h) as i32;
+                self.visible[i] = VISIBLE;
             }
-
-            let scale = 1.0 / z;
-            self.screen_x[i] = ((self.world_x[i] - camera_pos.x) * scale * half_w + half_w) as i32;
-            self.screen_y[i] = ((camera_pos.y - self.world_y[i]) * scale * half_h + half_h) as i32;
-            self.visible[i] = VISIBLE;
         }
     }
 
@@ -468,8 +481,15 @@ impl PointPool {
             return;
         }
 
-        for i in start..end {
-            self.write_transformed_point_from_base_matrix(i, m);
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx512f"),
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        {
+            for i in start..end {
+                self.write_transformed_point_from_base_matrix(i, m);
+            }
         }
     }
 

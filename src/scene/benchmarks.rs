@@ -1,15 +1,13 @@
+use crate::captions::{CaptionAnchor, CaptionLayout, CaptionOffset, SceneCaption};
 use crate::geometry::TriangleRenderMode;
 use crate::groups::GroupTransform;
+use crate::scene::{SceneFile, SceneGroup, SceneLight, Shape};
 use crate::world::WorldPos;
 use std::f32::consts::PI;
 
 use super::{
     DEFAULT_TORUS_MAJOR_RADIUS, DEFAULT_TORUS_MAJOR_SEGMENTS, DEFAULT_TORUS_MINOR_RADIUS,
     DEFAULT_TORUS_MINOR_SEGMENTS,
-};
-use crate::scene::{
-    CaptionAnchor, CaptionLayout, CaptionOffset, SceneCaption, SceneFile, SceneGroup, SceneLight,
-    Shape,
 };
 
 const DEFAULT_SIDE: usize = 2;
