@@ -4,7 +4,7 @@ use crate::sim::pool::EngineMsg;
 use crate::sim::present::{Presenter, RateCounter};
 use crate::sim::render::{Renderer, SceneStatic};
 use crate::sim::state::{FrameKey, WorldState};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ struct Published {
 struct Shared {
     latest: Mutex<Published>,
     changed: Condvar,
+    ticks_per_second: AtomicU32,
 }
 
 /// The engine without prediction: one thread applies inputs and ticks, one thread renders
@@ -53,6 +54,7 @@ pub fn run_plain<P: Presenter + Send>(
             cause: Cause::Tick,
         }),
         changed: Condvar::new(),
+        ticks_per_second: AtomicU32::new(0),
     };
     let records = config.log_records;
     let render_loop = config.render_loop;
@@ -82,6 +84,7 @@ fn state_thread(
     let mut state = WorldState::default();
     let mut version = 0;
     let mut next_tick = config.start + config.tick;
+    let mut rates = RateCounter::new();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         let mut changed = None;
@@ -90,7 +93,9 @@ fn state_thread(
             while next_tick <= now {
                 state = state.tick();
                 next_tick += config.tick.max(Duration::from_micros(100));
+                rates.tick();
             }
+            shared.ticks_per_second.store(rates.tps, Ordering::Relaxed);
             if state != before {
                 changed = Some(Cause::Tick);
             }
@@ -163,6 +168,7 @@ fn render_thread<P: Presenter>(
         };
         renderer.render(&key, &mut frame, &never_cancel);
         rates.frame();
+        rates.tps = shared.ticks_per_second.load(Ordering::Relaxed);
         rates.write_lines(&mut hud);
         presenter.present(&key, &frame, &hud)?;
         log.present(PresentRecord {

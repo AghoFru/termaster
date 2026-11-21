@@ -22,7 +22,8 @@ use termaster::sim::render::SceneStatic;
 use termaster::sim::spec::{ModelKind, SpecConfig, SpecEngine};
 use termaster::sim::state::{Action, FrameKey};
 
-static RUNNING: AtomicBool = AtomicBool::new(true);
+/// Set once to end the app. The engines stop when it is true.
+static QUIT: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAGNOLIA_MESH_PATH: &str = "assets/magnolia.obj";
 const MAX_DEFAULT_WORKERS: usize = 6;
 const LOG_RECORDS: usize = 4096;
@@ -60,7 +61,7 @@ fn main() -> color_eyre::Result<()> {
     let input_handle = if flamegraph_run {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(8));
-            RUNNING.store(false, Ordering::Relaxed);
+            QUIT.store(true, Ordering::Relaxed);
         });
         None
     } else {
@@ -78,7 +79,7 @@ fn main() -> color_eyre::Result<()> {
             log_records: LOG_RECORDS,
             ..spec_config(worker_count(&args), ModelKind::Predictor, start)
         };
-        SpecEngine::new(static_scene, presenter, rx, tx, config).run(&RUNNING)?;
+        SpecEngine::new(static_scene, presenter, rx, tx, config).run(&QUIT)?;
     } else {
         let config = PlainConfig {
             tick: GAME_TICK,
@@ -87,7 +88,7 @@ fn main() -> color_eyre::Result<()> {
             log_records: LOG_RECORDS,
         };
         drop(tx);
-        run_plain(static_scene, presenter, rx, config, &RUNNING)?;
+        run_plain(static_scene, presenter, rx, config, &QUIT)?;
     }
 
     if let Some(input_handle) = input_handle {
@@ -182,7 +183,7 @@ fn key_action(code: KeyCode) -> Option<Action> {
 }
 
 fn get_input(tx: &SyncSender<EngineMsg>) -> std::io::Result<()> {
-    while RUNNING.load(Ordering::Relaxed) {
+    while !QUIT.load(Ordering::Relaxed) {
         let Event::Key(key_event) = crossterm::event::read()? else {
             continue;
         };
@@ -190,7 +191,7 @@ fn get_input(tx: &SyncSender<EngineMsg>) -> std::io::Result<()> {
             continue;
         }
         if key_event.code == KeyCode::Char('q') {
-            RUNNING.store(false, Ordering::Relaxed);
+            QUIT.store(true, Ordering::Relaxed);
             break;
         }
         if let Some(action) = key_action(key_event.code) {
