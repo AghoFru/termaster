@@ -155,24 +155,16 @@ impl<P: Presenter> SpecEngine<P> {
     ) -> std::io::Result<(RunLog, P)> {
         self.show(Cause::Tick)?;
         while !stop.load(Ordering::Relaxed) {
-            if !self.pending.is_empty() {
-                self.on_inputs()?;
-                continue;
-            }
             let now = Instant::now();
-            if now >= self.next_tick {
-                self.on_tick(now)?;
-                continue;
-            }
-            match self.rx.recv_timeout(self.next_tick - now) {
-                Ok(EngineMsg::Input(input)) => {
-                    self.pending.push_back(input);
-                    self.on_inputs()?;
+            if self.pending.is_empty() && now < self.next_tick {
+                match self.rx.recv_timeout(self.next_tick - now) {
+                    Ok(EngineMsg::Input(input)) => self.pending.push_back(input),
+                    Ok(EngineMsg::Rendered(done)) => self.on_rendered(done),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                Ok(EngineMsg::Rendered(done)) => self.on_rendered(done),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
             }
+            self.step()?;
         }
         return Ok(self.shutdown());
     }
@@ -194,32 +186,10 @@ impl<P: Presenter> SpecEngine<P> {
         return (log, presenter);
     }
 
-    fn on_tick(
-        &mut self,
-        now: Instant,
-    ) -> std::io::Result<()> {
-        let before = self.state;
-        while self.next_tick <= now {
-            self.predictor.learn(&self.context, self.window_action);
-            self.context.observe(self.window_action);
-            self.window_action = None;
-            self.window_tick += 1;
-            self.next_tick += self.tick.max(Duration::from_micros(100));
-            self.state = self.state.tick();
-            self.rates.tick();
-        }
-        if self.state != before {
-            self.version += 1;
-            self.show(Cause::Tick)?;
-        } else {
-            self.replan();
-        }
-        return Ok(());
-    }
-
-    /// Applies every queued input, then presents once. Under key repeat a miss would
-    /// otherwise render each old state in turn and fall behind.
-    fn on_inputs(&mut self) -> std::io::Result<()> {
+    /// Applies every due tick and every queued input in time order, then presents once.
+    /// After a slow miss, this skips the states that are already old instead of rendering
+    /// each of them in turn, as the plain engine does.
+    fn step(&mut self) -> std::io::Result<()> {
         while self.pending.len() < PENDING_INPUTS {
             match self.rx.try_recv() {
                 Ok(EngineMsg::Input(input)) => self.pending.push_back(input),
@@ -227,21 +197,62 @@ impl<P: Presenter> SpecEngine<P> {
                 Err(_) => break,
             }
         }
-        let mut last_change = None;
-        while let Some(input) = self.pending.pop_front() {
-            if self.apply_input(input) {
-                last_change = Some(input);
+        let before = self.version;
+        let mut ticked = false;
+        let mut last_input = None;
+        let now = Instant::now();
+        loop {
+            let input_first = self
+                .pending
+                .front()
+                .is_some_and(|input| input.at < self.next_tick);
+            if input_first || (self.next_tick > now && !self.pending.is_empty()) {
+                let Some(input) = self.pending.pop_front() else {
+                    break;
+                };
+                if self.apply_input(input) {
+                    last_input = Some(input);
+                }
+            } else if self.next_tick <= now {
+                self.advance_tick();
+                ticked = true;
+            } else {
+                break;
             }
         }
-        let Some(input) = last_change else {
+        if self.version == before {
+            if ticked || last_input.is_some() {
+                self.replan();
+            }
             return Ok(());
+        }
+        let cause = if last_input.is_some() {
+            Cause::Input
+        } else {
+            Cause::Tick
         };
-        let source = self.show(Cause::Input)?;
-        self.hud.presses += 1;
-        self.hud.hits += (source == FrameSource::Hit) as u32;
-        self.hud.last_source = Some(source);
-        self.hud.last_latency = input.at.elapsed();
+        let source = self.show(cause)?;
+        if let Some(input) = last_input {
+            self.hud.presses += 1;
+            self.hud.hits += (source == FrameSource::Hit) as u32;
+            self.hud.last_source = Some(source);
+            self.hud.last_latency = input.at.elapsed();
+        }
         return Ok(());
+    }
+
+    fn advance_tick(&mut self) {
+        self.predictor.learn(&self.context, self.window_action);
+        self.context.observe(self.window_action);
+        self.window_action = None;
+        self.window_tick += 1;
+        self.next_tick += self.tick.max(Duration::from_micros(100));
+        let next = self.state.tick();
+        if next != self.state {
+            self.state = next;
+            self.version += 1;
+        }
+        self.rates.tick();
     }
 
     /// Applies one input and logs it. Returns true when the state changed.
