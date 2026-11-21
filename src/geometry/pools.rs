@@ -51,13 +51,32 @@ impl TrianglePool {
         self.render_mode.push(render_mode);
     }
 
+    pub fn len(&self) -> usize {
+        return self.a.len();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.a.is_empty();
+    }
+
     pub fn draw(
         &self,
         framebuffer: &mut FrameBuffer,
         point_pool: &PointPool,
         light_pool: &LightPool,
     ) {
-        for i in 0..self.a.len() {
+        self.draw_range(framebuffer, point_pool, light_pool, 0..self.a.len());
+    }
+
+    /// Draws a slice of the triangles, so a caller can stop between slices.
+    pub fn draw_range(
+        &self,
+        framebuffer: &mut FrameBuffer,
+        point_pool: &PointPool,
+        light_pool: &LightPool,
+        range: std::ops::Range<usize>,
+    ) {
+        for i in range {
             let a = self.a[i];
             let b = self.b[i];
             let c = self.c[i];

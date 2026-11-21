@@ -5,4 +5,5 @@ pub mod groups;
 pub mod points;
 pub mod scene;
 pub mod shapes;
+pub mod sim;
 pub mod world;

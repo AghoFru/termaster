@@ -35,6 +35,21 @@ impl FrameBuffer {
             .resize(width as usize * height as usize, f32::INFINITY);
     }
 
+    pub fn size(&self) -> (u16, u16) {
+        return (self.width, self.height);
+    }
+
+    /// True when both buffers would show the same picture. Depth is not compared.
+    pub fn same_image(
+        &self,
+        other: &FrameBuffer,
+    ) -> bool {
+        return self.width == other.width
+            && self.height == other.height
+            && self.cells == other.cells
+            && self.brightness == other.brightness;
+    }
+
     pub fn clear(&mut self) {
         self.cells.fill(0);
         self.brightness.fill(0);
