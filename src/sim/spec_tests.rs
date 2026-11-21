@@ -168,3 +168,56 @@ fn perfect_predictor_hits_and_never_shows_a_wrong_frame() {
     assert!(summary.tick_hits > 0, "{summary:?}");
     assert!(summary.hits > 0, "{summary:?}");
 }
+
+#[test]
+fn queued_inputs_coalesce_into_one_present() {
+    let scene = SceneStatic::from_scene_file(&spinning_donut_scene()).unwrap();
+    let (tx, rx) = sync_channel(ENGINE_CHANNEL_CAPACITY);
+    let presenter = CheckingPresenter {
+        reference: Renderer::new(scene.clone()),
+        scratch: FrameBuffer::new(),
+        presented: 0,
+        wrong: 0,
+        last_key: None,
+    };
+    let start = Instant::now();
+    let config = SpecConfig {
+        workers: 1,
+        cache_frames: 4,
+        tick: Duration::from_millis(300),
+        limits: PlanLimits {
+            windows: 1,
+            beam: 1,
+            min_prob: 0.5,
+        },
+        model: ModelKind::Predictor,
+        hud: false,
+        start,
+        log_records: 64,
+    };
+    let engine = SpecEngine::new(scene, presenter, rx, tx.clone(), config);
+    for _ in 0..6 {
+        let input = InputEvent {
+            action: Action::YawLeft,
+            at: Instant::now(),
+        };
+        tx.send(EngineMsg::Input(input)).unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    let (log, presenter) = std::thread::scope(|scope| {
+        let runner = scope.spawn(|| engine.run(&stop).unwrap());
+        std::thread::sleep(Duration::from_millis(150));
+        stop.store(true, Ordering::Relaxed);
+        return runner.join().unwrap();
+    });
+    let input_presents = log
+        .presents
+        .iter()
+        .filter(|p| p.cause == Cause::Input)
+        .count();
+    assert_eq!(input_presents, 1);
+    assert_eq!(presenter.wrong, 0);
+    assert_eq!(presenter.last_key.unwrap().state.yaw_steps, 72 - 6);
+    let summary = summarize(&log);
+    assert_eq!(summary.input_latency.count, 6);
+}

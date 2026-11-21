@@ -155,8 +155,8 @@ impl<P: Presenter> SpecEngine<P> {
     ) -> std::io::Result<(RunLog, P)> {
         self.show(Cause::Tick)?;
         while !stop.load(Ordering::Relaxed) {
-            if let Some(input) = self.pending.pop_front() {
-                self.on_input(input)?;
+            if !self.pending.is_empty() {
+                self.on_inputs()?;
                 continue;
             }
             let now = Instant::now();
@@ -165,7 +165,10 @@ impl<P: Presenter> SpecEngine<P> {
                 continue;
             }
             match self.rx.recv_timeout(self.next_tick - now) {
-                Ok(EngineMsg::Input(input)) => self.on_input(input)?,
+                Ok(EngineMsg::Input(input)) => {
+                    self.pending.push_back(input);
+                    self.on_inputs()?;
+                }
                 Ok(EngineMsg::Rendered(done)) => self.on_rendered(done),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -214,10 +217,38 @@ impl<P: Presenter> SpecEngine<P> {
         return Ok(());
     }
 
-    fn on_input(
+    /// Applies every queued input, then presents once. Under key repeat a miss would
+    /// otherwise render each old state in turn and fall behind.
+    fn on_inputs(&mut self) -> std::io::Result<()> {
+        while self.pending.len() < PENDING_INPUTS {
+            match self.rx.try_recv() {
+                Ok(EngineMsg::Input(input)) => self.pending.push_back(input),
+                Ok(EngineMsg::Rendered(done)) => self.on_rendered(done),
+                Err(_) => break,
+            }
+        }
+        let mut last_change = None;
+        while let Some(input) = self.pending.pop_front() {
+            if self.apply_input(input) {
+                last_change = Some(input);
+            }
+        }
+        let Some(input) = last_change else {
+            return Ok(());
+        };
+        let source = self.show(Cause::Input)?;
+        self.hud.presses += 1;
+        self.hud.hits += (source == FrameSource::Hit) as u32;
+        self.hud.last_source = Some(source);
+        self.hud.last_latency = input.at.elapsed();
+        return Ok(());
+    }
+
+    /// Applies one input and logs it. Returns true when the state changed.
+    fn apply_input(
         &mut self,
         input: InputEvent,
-    ) -> std::io::Result<()> {
+    ) -> bool {
         if self.window_action.is_none() {
             self.window_action = Some(input.action);
         }
@@ -228,7 +259,7 @@ impl<P: Presenter> SpecEngine<P> {
                 at: input.at,
                 version: None,
             });
-            return Ok(());
+            return false;
         }
         self.state = next;
         self.version += 1;
@@ -236,12 +267,7 @@ impl<P: Presenter> SpecEngine<P> {
             at: input.at,
             version: Some(self.version),
         });
-        let source = self.show(Cause::Input)?;
-        self.hud.presses += 1;
-        self.hud.hits += (source == FrameSource::Hit) as u32;
-        self.hud.last_source = Some(source);
-        self.hud.last_latency = input.at.elapsed();
-        return Ok(());
+        return true;
     }
 
     fn on_rendered(
