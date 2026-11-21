@@ -23,3 +23,9 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# The codebase uses explicit returns and wide SIMD rasterizer signatures on purpose.
+[lints.clippy]
+needless_return = "allow"
+too_many_arguments = "allow"
+new_without_default = "allow"

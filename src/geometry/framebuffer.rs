@@ -1,6 +1,5 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
-use std::f32::INFINITY;
 use std::io::Write;
 use std::path::Path;
 
@@ -33,13 +32,13 @@ impl FrameBuffer {
         self.cells.resize(width as usize * height as usize, 0);
         self.brightness.resize(width as usize * height as usize, 0);
         self.depth
-            .resize(width as usize * height as usize, INFINITY);
+            .resize(width as usize * height as usize, f32::INFINITY);
     }
 
     pub fn clear(&mut self) {
         self.cells.fill(0);
         self.brightness.fill(0);
-        self.depth.fill(INFINITY);
+        self.depth.fill(f32::INFINITY);
     }
 
     pub fn set(
@@ -97,7 +96,7 @@ impl FrameBuffer {
         let index = cell_y * self.width as usize + cell_x;
 
         self.cells[index] |= BRAILLE_DOTS[bit_index];
-        self.brightness[index] = self.brightness[index].max(255);
+        self.brightness[index] = 255;
     }
 
     pub fn flush(

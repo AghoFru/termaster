@@ -185,11 +185,11 @@ fn render_loop(
 
 fn get_input() -> std::io::Result<()> {
     while RUNNING.load(Ordering::Relaxed) {
-        if let crossterm::event::Event::Key(key_event) = crossterm::event::read()? {
-            if key_event.code == KeyCode::Char('q') {
-                RUNNING.store(false, Ordering::Relaxed);
-                break;
-            }
+        if let crossterm::event::Event::Key(key_event) = crossterm::event::read()?
+            && key_event.code == KeyCode::Char('q')
+        {
+            RUNNING.store(false, Ordering::Relaxed);
+            break;
         }
     }
     Ok(())

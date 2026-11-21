@@ -375,10 +375,10 @@ fn track_ffmpeg_progress(
     for line in reader.lines() {
         let line = line?;
 
-        if let Some(frame) = line.strip_prefix("frame=") {
-            if let Ok(frame) = frame.parse::<u64>() {
-                encode_progress.set_position(frame.min(total_frames as u64));
-            }
+        if let Some(frame) = line.strip_prefix("frame=")
+            && let Ok(frame) = frame.parse::<u64>()
+        {
+            encode_progress.set_position(frame.min(total_frames as u64));
         }
     }
 
