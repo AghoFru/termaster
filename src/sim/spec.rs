@@ -153,8 +153,7 @@ impl<P: Presenter> SpecEngine<P> {
         mut self,
         stop: &AtomicBool,
     ) -> std::io::Result<(RunLog, P)> {
-        self.present(Cause::Tick)?;
-        self.replan();
+        self.show(Cause::Tick)?;
         while !stop.load(Ordering::Relaxed) {
             if let Some(input) = self.pending.pop_front() {
                 self.on_input(input)?;
@@ -208,9 +207,10 @@ impl<P: Presenter> SpecEngine<P> {
         }
         if self.state != before {
             self.version += 1;
-            self.present(Cause::Tick)?;
+            self.show(Cause::Tick)?;
+        } else {
+            self.replan();
         }
-        self.replan();
         return Ok(());
     }
 
@@ -236,12 +236,11 @@ impl<P: Presenter> SpecEngine<P> {
             at: input.at,
             version: Some(self.version),
         });
-        let source = self.present(Cause::Input)?;
+        let source = self.show(Cause::Input)?;
         self.hud.presses += 1;
         self.hud.hits += (source == FrameSource::Hit) as u32;
         self.hud.last_source = Some(source);
         self.hud.last_latency = input.at.elapsed();
-        self.replan();
         return Ok(());
     }
 
@@ -259,6 +258,8 @@ impl<P: Presenter> SpecEngine<P> {
         if let Some(old) = self.cache.insert(done.key, done.frame) {
             self.free.push(old);
         }
+        // A lane is free again: give it the next admitted branch of the current plan.
+        self.dispatch();
     }
 
     fn key(
@@ -280,6 +281,24 @@ impl<P: Presenter> SpecEngine<P> {
             .inflight
             .iter()
             .any(|job| job.key == *key && !job.cancel.load(Ordering::Relaxed));
+    }
+
+    /// Presents the new state and plans from it. On a hit the frame goes out first. On a
+    /// miss the plan goes out first, so workers render the next tick while this thread
+    /// renders the current frame.
+    fn show(
+        &mut self,
+        cause: Cause,
+    ) -> std::io::Result<FrameSource> {
+        self.viewport = self.presenter.viewport();
+        let key = self.key(self.state);
+        if self.cache.contains(&key) {
+            let source = self.present(cause)?;
+            self.replan();
+            return Ok(source);
+        }
+        self.replan();
+        return self.present(cause);
     }
 
     /// Shows the frame for the current state: a ready frame, a frame a worker is finishing,
@@ -308,6 +327,8 @@ impl<P: Presenter> SpecEngine<P> {
         self.log.present(PresentRecord {
             at: Instant::now(),
             version: self.version,
+            anim_tick: self.state.anim_tick,
+            paused: self.state.paused,
             source,
             cause,
         });
@@ -397,7 +418,8 @@ impl<P: Presenter> SpecEngine<P> {
             force_hit_rate(&mut self.branches, keep_permille, seed);
         }
         self.cancel_stale();
-        for index in 0..self.branches.len() {
+        // Touch from least to most urgent, so the most urgent frame is the newest in the LRU.
+        for index in (0..self.branches.len()).rev() {
             let key = self.key(self.branches[index].state);
             self.cache.touch(&key);
         }

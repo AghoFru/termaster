@@ -24,6 +24,9 @@ pub enum Cause {
 pub struct PresentRecord {
     pub at: Instant,
     pub version: u64,
+    /// Animation tick and pause flag of the presented state, for frame-time measurement.
+    pub anim_tick: u64,
+    pub paused: bool,
     pub source: FrameSource,
     pub cause: Cause,
 }
@@ -124,8 +127,33 @@ pub struct Summary {
     pub in_flight: usize,
     pub misses: usize,
     pub tick_hits: usize,
+    pub tick_in_flight: usize,
+    pub tick_misses: usize,
     pub tick_frames: usize,
     pub dropped_records: u64,
+}
+
+/// Time between frames that advance the animation. A pause resets the measurement, so a
+/// paused scene does not count as a long frame. A skipped tick does count.
+fn animation_intervals(presents: &[PresentRecord]) -> Vec<Duration> {
+    let mut intervals = Vec::with_capacity(presents.len());
+    let mut last: Option<&PresentRecord> = None;
+    for present in presents {
+        // Tick 0 is shown before the clock starts, so its interval is warm-up, not a frame.
+        if present.paused || present.anim_tick == 0 {
+            last = None;
+            continue;
+        }
+        match last {
+            Some(prev) if present.anim_tick > prev.anim_tick => {
+                intervals.push(present.at.saturating_duration_since(prev.at));
+                last = Some(present);
+            }
+            Some(_) => {}
+            None => last = Some(present),
+        }
+    }
+    return intervals;
 }
 
 /// Latency is from key arrival to the first present of a version that includes the key.
@@ -158,16 +186,15 @@ pub fn summarize(log: &RunLog) -> Summary {
     }
     summary.input_latency = Percentiles::from_durations(&mut latencies);
 
-    let mut intervals: Vec<Duration> = log
-        .presents
-        .windows(2)
-        .map(|pair| pair[1].at.saturating_duration_since(pair[0].at))
-        .collect();
+    let mut intervals = animation_intervals(&log.presents);
     summary.frame_interval = Percentiles::from_durations(&mut intervals);
     for present in log.presents.iter().filter(|p| p.cause == Cause::Tick) {
         summary.tick_frames += 1;
-        if present.source == FrameSource::Hit {
-            summary.tick_hits += 1;
+        match present.source {
+            FrameSource::Hit => summary.tick_hits += 1,
+            FrameSource::InFlight => summary.tick_in_flight += 1,
+            FrameSource::Miss => summary.tick_misses += 1,
+            FrameSource::Plain => {}
         }
     }
     return summary;
@@ -194,6 +221,8 @@ mod tests {
             log.present(PresentRecord {
                 at: ms(at),
                 version,
+                anim_tick: version,
+                paused: false,
                 source: FrameSource::Plain,
                 cause: Cause::Tick,
             });
@@ -209,12 +238,40 @@ mod tests {
     }
 
     #[test]
+    fn pauses_do_not_count_as_long_frames() {
+        let start = Instant::now();
+        let mut log = RunLog::with_capacity(8);
+        let frames = [
+            (0, 1, false),
+            (32, 2, false),
+            (40, 2, true),
+            (900, 2, false),
+            (932, 3, false),
+        ];
+        for (version, (at, tick, paused)) in frames.into_iter().enumerate() {
+            log.present(PresentRecord {
+                at: start + Duration::from_millis(at),
+                version: version as u64 + 1,
+                anim_tick: tick,
+                paused,
+                source: FrameSource::Hit,
+                cause: Cause::Tick,
+            });
+        }
+        let summary = summarize(&log);
+        assert_eq!(summary.frame_interval.count, 2);
+        assert!((summary.frame_interval.max_ms - 32.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn log_is_bounded() {
         let mut log = RunLog::with_capacity(2);
         for version in 0..10 {
             log.present(PresentRecord {
                 at: Instant::now(),
                 version,
+                anim_tick: version,
+                paused: false,
                 source: FrameSource::Hit,
                 cause: Cause::Tick,
             });

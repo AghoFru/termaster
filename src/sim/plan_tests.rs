@@ -82,6 +82,28 @@ fn next_window_ranks_before_deeper_windows() {
 }
 
 #[test]
+fn idle_chain_is_always_planned_as_a_fallback() {
+    // A model sure of a key every window still leaves the "no key" tick frames in the plan.
+    let model = Fixed(probs(&[(Some(Action::YawRight), 1.0)]));
+    let mut planner = Planner::new();
+    let root = WorldState::default();
+    let branches = planner.plan(
+        root,
+        Phase::Open,
+        InputContext::default(),
+        0,
+        &model,
+        limits(3),
+    );
+    let mut idle = root;
+    for window in 0..3 {
+        idle = idle.tick();
+        let fallback = branches.iter().find(|b| b.state == idle).unwrap();
+        assert_eq!(fallback.window, window);
+    }
+}
+
+#[test]
 fn seen_phase_only_ticks_the_current_window() {
     let model = Fixed(probs(&[(Some(Action::YawRight), 1.0)]));
     let mut planner = Planner::new();

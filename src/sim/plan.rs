@@ -99,6 +99,14 @@ impl Planner {
             std::mem::swap(&mut self.hyps, &mut self.next);
         }
 
+        // Tick frames are hard deadlines. A key near a tick boundary can land in either
+        // window, so the "no key" chain is always kept as a fallback, ranked last in its window.
+        let mut idle = root;
+        for window in 0..windows {
+            idle = idle.tick();
+            ensure_branch(&mut self.branches, root, idle, window);
+        }
+
         self.branches.sort_by(|a, b| {
             a.window
                 .cmp(&b.window)
@@ -198,6 +206,34 @@ fn add_branch(
         .min_by(|&a, &b| branches[a].prob.total_cmp(&branches[b].prob))
         .unwrap_or(0);
     if branches[weakest].prob < prob {
+        branches[weakest] = branch;
+    }
+}
+
+fn ensure_branch(
+    branches: &mut Vec<Branch>,
+    root: WorldState,
+    state: WorldState,
+    window: u8,
+) {
+    if state == root || branches.iter().any(|b| b.state == state) {
+        return;
+    }
+    let branch = Branch {
+        state,
+        window,
+        prob: 0.0,
+        from_input: false,
+    };
+    if branches.len() < MAX_BRANCHES {
+        branches.push(branch);
+        return;
+    }
+    // Full: the fallback replaces the least likely branch of a later window.
+    let weakest = (0..branches.len())
+        .filter(|&i| branches[i].window > window)
+        .min_by(|&a, &b| branches[a].prob.total_cmp(&branches[b].prob));
+    if let Some(weakest) = weakest {
         branches[weakest] = branch;
     }
 }
