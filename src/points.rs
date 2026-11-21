@@ -7,15 +7,18 @@ use std::arch::aarch64::*;
     all(target_arch = "x86_64", target_feature = "avx2")
 ))]
 use std::arch::x86_64::*;
+use std::sync::Arc;
 
 pub const NEAR: f32 = 0.1;
 const VISIBLE: u8 = 1;
 const HIDDEN: u8 = 0;
+/// Static base positions sit behind `Arc`, so a clone shares the mesh and copies only the
+/// per-frame arrays.
 #[derive(Clone)]
 pub struct PointPool {
-    pub base_x: Vec<f32>,
-    pub base_y: Vec<f32>,
-    pub base_z: Vec<f32>,
+    pub base_x: Arc<Vec<f32>>,
+    pub base_y: Arc<Vec<f32>>,
+    pub base_z: Arc<Vec<f32>>,
 
     pub world_x: Vec<f32>,
     pub world_y: Vec<f32>,
@@ -29,9 +32,9 @@ pub struct PointPool {
 impl PointPool {
     pub fn new() -> Self {
         return Self {
-            base_x: Vec::new(),
-            base_y: Vec::new(),
-            base_z: Vec::new(),
+            base_x: Arc::new(Vec::new()),
+            base_y: Arc::new(Vec::new()),
+            base_z: Arc::new(Vec::new()),
 
             world_x: Vec::new(),
             world_y: Vec::new(),
@@ -47,9 +50,9 @@ impl PointPool {
         &mut self,
         point: WorldPos,
     ) {
-        self.base_x.push(point.x);
-        self.base_y.push(point.y);
-        self.base_z.push(point.z);
+        Arc::make_mut(&mut self.base_x).push(point.x);
+        Arc::make_mut(&mut self.base_y).push(point.y);
+        Arc::make_mut(&mut self.base_z).push(point.z);
 
         self.world_x.push(point.x);
         self.world_y.push(point.y);
@@ -65,9 +68,9 @@ impl PointPool {
         points: [WorldPos; N],
     ) {
         for point in points {
-            self.base_x.push(point.x);
-            self.base_y.push(point.y);
-            self.base_z.push(point.z);
+            Arc::make_mut(&mut self.base_x).push(point.x);
+            Arc::make_mut(&mut self.base_y).push(point.y);
+            Arc::make_mut(&mut self.base_z).push(point.z);
 
             self.world_x.push(point.x);
             self.world_y.push(point.y);

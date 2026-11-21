@@ -163,10 +163,8 @@ pub struct PolyGroups {
     orbit_tilt_y: Vec<f32>,
     orbit_tilt_z: Vec<f32>,
 
-    spin_transform: Vec<Mat4>,
-    group_offset_x: Vec<f32>,
-    group_offset_y: Vec<f32>,
-    group_offset_z: Vec<f32>,
+    // Tick counter for `update_groups_serial` callers that step in place.
+    legacy_tick: u64,
 }
 
 impl PolyGroups {
@@ -200,10 +198,7 @@ impl PolyGroups {
             orbit_tilt_x: Vec::new(),
             orbit_tilt_y: Vec::new(),
             orbit_tilt_z: Vec::new(),
-            spin_transform: Vec::new(),
-            group_offset_x: Vec::new(),
-            group_offset_y: Vec::new(),
-            group_offset_z: Vec::new(),
+            legacy_tick: 0,
         };
     }
 
@@ -349,11 +344,6 @@ impl PolyGroups {
             }
         }
 
-        self.spin_transform.push(Mat4::IDENTITY);
-        self.group_offset_x.push(0.0);
-        self.group_offset_y.push(0.0);
-        self.group_offset_z.push(0.0);
-
         return group;
     }
 
@@ -382,104 +372,181 @@ impl PolyGroups {
     }
 }
 
+/// Steps the legacy tick counter by one and writes the new world positions.
 pub fn update_groups_serial(
     groups: &mut PolyGroups,
     point_pool: &mut PointPool,
 ) {
-    advance_group_state(groups);
-    build_group_transform_outputs(groups);
-    apply_group_transforms(groups, point_pool);
+    groups.legacy_tick += 1;
+    groups.apply_tick(groups.legacy_tick, Mat4::IDENTITY, point_pool);
 }
 
-fn advance_group_state(groups: &mut PolyGroups) {
-    for i in 0..groups.group_count() {
-        advance_group_state_scalar(groups, i);
-    }
-}
+impl PolyGroups {
+    /// Writes world positions for animation tick `anim_tick`.
+    ///
+    /// The group state is a pure function of the tick, so a speculative copy of the world
+    /// needs only the tick and the user transform, not a copy of the group arrays.
+    pub fn apply_tick(
+        &self,
+        anim_tick: u64,
+        user_transform: Mat4,
+        point_pool: &mut PointPool,
+    ) {
+        for group in 0..self.group_count() {
+            let (spin, group_offset) = self.group_pose(group, anim_tick);
+            let object_end = self.group_object_start[group] + self.group_object_len[group];
 
-fn advance_group_state_scalar(
-    groups: &mut PolyGroups,
-    i: usize,
-) {
-    groups.spin_angle[i] = (groups.spin_angle[i] + groups.spin_angle_per_tick[i]) % TAU;
-    groups.orbit_angle[i] = (groups.orbit_angle[i] + groups.orbit_angle_per_tick[i]) % TAU;
-    groups.offset_x[i] += groups.velocity_x[i];
-    groups.offset_y[i] += groups.velocity_y[i];
-    groups.offset_z[i] += groups.velocity_z[i];
-}
+            for object in self.group_object_start[group]..object_end {
+                let center = Vec3::new(
+                    self.object_center_x[object],
+                    self.object_center_y[object],
+                    self.object_center_z[object],
+                );
+                let transform = user_transform
+                    * Mat4::from_translation(group_offset)
+                    * Mat4::from_translation(center)
+                    * spin
+                    * Mat4::from_translation(-center);
 
-fn build_group_transform_outputs(groups: &mut PolyGroups) {
-    for i in 0..groups.group_count() {
-        build_group_transform_output_scalar(groups, i);
-    }
-}
-
-fn build_group_transform_output_scalar(
-    groups: &mut PolyGroups,
-    i: usize,
-) {
-    groups.spin_transform[i] = match groups.transform_kind[i] {
-        TRANSFORM_TRANSLATE_X => Mat4::from_rotation_x(groups.spin_angle[i]),
-        TRANSFORM_TRANSLATE_Y => Mat4::from_rotation_y(groups.spin_angle[i]),
-        TRANSFORM_TRANSLATE_Z => Mat4::from_rotation_z(groups.spin_angle[i]),
-        _ => {
-            Mat4::from_rotation_x(groups.spin_angle[i])
-                * Mat4::from_rotation_y(groups.spin_angle[i])
+                point_pool.write_transformed_range_from_base(
+                    self.object_start[object],
+                    self.object_len[object],
+                    transform,
+                );
+            }
         }
-    };
-
-    if groups.transform_kind[i] == TRANSFORM_TRANSLATE
-        || groups.transform_kind[i] == TRANSFORM_TRANSLATE_X
-        || groups.transform_kind[i] == TRANSFORM_TRANSLATE_Y
-        || groups.transform_kind[i] == TRANSFORM_TRANSLATE_Z
-    {
-        groups.group_offset_x[i] = groups.offset_x[i];
-        groups.group_offset_y[i] = groups.offset_y[i];
-        groups.group_offset_z[i] = groups.offset_z[i];
-        return;
     }
 
-    let orbit_tilt = Mat4::from_rotation_z(groups.orbit_tilt_z[i])
-        * Mat4::from_rotation_y(groups.orbit_tilt_y[i])
-        * Mat4::from_rotation_x(groups.orbit_tilt_x[i]);
-    let orbit = orbit_tilt
-        * Mat4::from_rotation_y(-groups.orbit_angle[i])
-        * Mat4::from_translation(Vec3::new(groups.orbit_radius[i], 0.0, 0.0));
-    let tilted_orbit = orbit.transform_point3(Vec3::ZERO);
+    /// Mean of all object centers, used as the pivot for user rotation.
+    pub fn scene_center(&self) -> Vec3 {
+        let count = self.object_center_x.len();
 
-    groups.group_offset_x[i] = groups.orbit_center_x[i] + tilted_orbit.x - groups.group_center_x[i];
-    groups.group_offset_y[i] = groups.orbit_center_y[i] + tilted_orbit.y - groups.group_center_y[i];
-    groups.group_offset_z[i] = groups.orbit_center_z[i] + tilted_orbit.z - groups.group_center_z[i];
-}
+        if count == 0 {
+            return Vec3::ZERO;
+        }
 
-fn apply_group_transforms(
-    groups: &PolyGroups,
-    point_pool: &mut PointPool,
-) {
-    for group in 0..groups.group_count() {
-        let group_offset = Vec3::new(
-            groups.group_offset_x[group],
-            groups.group_offset_y[group],
-            groups.group_offset_z[group],
+        let sum_x: f32 = self.object_center_x.iter().sum();
+        let sum_y: f32 = self.object_center_y.iter().sum();
+        let sum_z: f32 = self.object_center_z.iter().sum();
+        return Vec3::new(sum_x, sum_y, sum_z) / count as f32;
+    }
+
+    fn group_pose(
+        &self,
+        i: usize,
+        anim_tick: u64,
+    ) -> (Mat4, Vec3) {
+        let spin_angle = angle_at(self.spin_angle[i], self.spin_angle_per_tick[i], anim_tick);
+        let spin = match self.transform_kind[i] {
+            TRANSFORM_TRANSLATE_X => Mat4::from_rotation_x(spin_angle),
+            TRANSFORM_TRANSLATE_Y => Mat4::from_rotation_y(spin_angle),
+            TRANSFORM_TRANSLATE_Z => Mat4::from_rotation_z(spin_angle),
+            _ => Mat4::from_rotation_x(spin_angle) * Mat4::from_rotation_y(spin_angle),
+        };
+
+        if self.transform_kind[i] != TRANSFORM_ORBIT {
+            let ticks = anim_tick as f64;
+            let offset = Vec3::new(
+                (self.offset_x[i] as f64 + self.velocity_x[i] as f64 * ticks) as f32,
+                (self.offset_y[i] as f64 + self.velocity_y[i] as f64 * ticks) as f32,
+                (self.offset_z[i] as f64 + self.velocity_z[i] as f64 * ticks) as f32,
+            );
+            return (spin, offset);
+        }
+
+        let orbit_angle = angle_at(self.orbit_angle[i], self.orbit_angle_per_tick[i], anim_tick);
+        let orbit_tilt = Mat4::from_rotation_z(self.orbit_tilt_z[i])
+            * Mat4::from_rotation_y(self.orbit_tilt_y[i])
+            * Mat4::from_rotation_x(self.orbit_tilt_x[i]);
+        let orbit = orbit_tilt
+            * Mat4::from_rotation_y(-orbit_angle)
+            * Mat4::from_translation(Vec3::new(self.orbit_radius[i], 0.0, 0.0));
+        let tilted_orbit = orbit.transform_point3(Vec3::ZERO);
+        let orbit_center = Vec3::new(
+            self.orbit_center_x[i],
+            self.orbit_center_y[i],
+            self.orbit_center_z[i],
         );
-        let object_end = groups.group_object_start[group] + groups.group_object_len[group];
+        let group_center = Vec3::new(
+            self.group_center_x[i],
+            self.group_center_y[i],
+            self.group_center_z[i],
+        );
 
-        for object in groups.group_object_start[group]..object_end {
-            let center = Vec3::new(
-                groups.object_center_x[object],
-                groups.object_center_y[object],
-                groups.object_center_z[object],
-            );
-            let transform = Mat4::from_translation(group_offset)
-                * Mat4::from_translation(center)
-                * groups.spin_transform[group]
-                * Mat4::from_translation(-center);
+        return (spin, orbit_center + tilted_orbit - group_center);
+    }
+}
 
-            point_pool.write_transformed_range_from_base(
-                groups.object_start[object],
-                groups.object_len[object],
-                transform,
+// f64 keeps the angle exact for long runs. Repeated f32 adds drift with the tick count.
+fn angle_at(
+    start: f32,
+    per_tick: f32,
+    anim_tick: u64,
+) -> f32 {
+    let angle = start as f64 + per_tick as f64 * anim_tick as f64;
+    return angle.rem_euclid(TAU as f64) as f32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one_cube_scene(transform: GroupTransform) -> (PolyGroups, PointPool) {
+        let mut groups = PolyGroups::new();
+        let mut points = PointPool::new();
+        let group = groups.add_group(transform);
+        for corner in 0..8 {
+            let x = (corner & 1) as f32 - 0.5;
+            let y = ((corner >> 1) & 1) as f32 - 0.5;
+            let z = ((corner >> 2) & 1) as f32 + 2.0;
+            points.add_point(WorldPos::new(x, y, z));
+        }
+        groups.push(group, 0, 8, WorldPos::new(0.0, 0.0, 2.5));
+        return (groups, points);
+    }
+
+    #[test]
+    fn tick_angle_matches_old_accumulated_angle() {
+        // The old engine added the per-tick angle in f32 and wrapped at TAU every tick.
+        let per_tick = std::f32::consts::PI / 60.0;
+        let mut accumulated = 0.0f32;
+        for tick in 1..=2_000u64 {
+            accumulated = (accumulated + per_tick) % TAU;
+            let direct = angle_at(0.0, per_tick, tick);
+            let diff = (direct - accumulated).abs();
+            assert!(
+                diff.min(TAU - diff) < 1e-3,
+                "tick {tick}: {direct} vs {accumulated}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_step_equals_direct_tick() {
+        let transform = GroupTransform::rotate_yx_orbit_tilted(
+            0.05,
+            0.02,
+            WorldPos::new(0.0, 0.0, 3.0),
+            1.5,
+            WorldPos::new(0.3, 0.0, 0.0),
+        );
+        let (mut groups, mut stepped) = one_cube_scene(transform);
+        let mut direct = stepped.clone();
+        for _ in 0..37 {
+            update_groups_serial(&mut groups, &mut stepped);
+        }
+        groups.apply_tick(37, Mat4::IDENTITY, &mut direct);
+        assert_eq!(stepped.world_x, direct.world_x);
+        assert_eq!(stepped.world_z, direct.world_z);
+    }
+
+    #[test]
+    fn clones_share_static_base_points() {
+        let (_, points) = one_cube_scene(GroupTransform::rotate_y_translate(
+            0.1,
+            WorldPos::new(0.0, 0.0, 0.0),
+        ));
+        let copy = points.clone();
+        assert!(std::sync::Arc::ptr_eq(&points.base_x, &copy.base_x));
     }
 }
