@@ -158,7 +158,12 @@ impl PointPool {
             return;
         }
 
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // AVX-512 implies AVX2. Only one x86_64 path may compile, or the second is dead code.
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(all(target_feature = "avx512f", target_feature = "avx512bw"))
+        ))]
         {
             unsafe {
                 let simd_len = self.world_x.len() / 8 * 8;
@@ -388,7 +393,11 @@ impl PointPool {
             return;
         }
 
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
         {
             unsafe {
                 let simd_end = start + len / 8 * 8;

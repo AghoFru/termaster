@@ -109,15 +109,9 @@ pub(super) fn fill_triangle(
                     let mut z_lanes = [0.0f32; 16];
                     _mm512_storeu_ps(z_lanes.as_mut_ptr(), z);
 
-                    for lane in 0..16 {
+                    for (lane, &z) in z_lanes.iter().enumerate() {
                         if mask & (1 << lane) != 0 {
-                            framebuffer.set_lit(
-                                base + lane as i32,
-                                y,
-                                z_lanes[lane],
-                                b'#',
-                                brightness,
-                            );
+                            framebuffer.set_lit(base + lane as i32, y, z, b'#', brightness);
                         }
                     }
                 }
@@ -225,15 +219,9 @@ pub(super) fn fill_triangle(
                     let mut z_lanes = [0.0f32; 8];
                     _mm256_storeu_ps(z_lanes.as_mut_ptr(), z);
 
-                    for lane in 0..8 {
+                    for (lane, &z) in z_lanes.iter().enumerate() {
                         if mask & (1 << lane) != 0 {
-                            framebuffer.set_lit(
-                                base + lane as i32,
-                                y,
-                                z_lanes[lane],
-                                b'#',
-                                brightness,
-                            );
+                            framebuffer.set_lit(base + lane as i32, y, z, b'#', brightness);
                         }
                     }
                 }
@@ -335,15 +323,9 @@ pub(super) fn fill_triangle(
                     let mut z_lanes = [0.0f32; 4];
                     _mm_storeu_ps(z_lanes.as_mut_ptr(), z);
 
-                    for lane in 0..4 {
+                    for (lane, &z) in z_lanes.iter().enumerate() {
                         if mask & (1 << lane) != 0 {
-                            framebuffer.set_lit(
-                                base + lane as i32,
-                                y,
-                                z_lanes[lane],
-                                b'#',
-                                brightness,
-                            );
+                            framebuffer.set_lit(base + lane as i32, y, z, b'#', brightness);
                         }
                     }
                 }
