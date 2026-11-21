@@ -1,8 +1,10 @@
 //! Speculative input prediction: render the likely next states ahead of time and present
 //! the matching frame when the real input arrives. See docs/input-prediction.md.
 
+pub mod bench;
 pub mod cache;
 pub mod metrics;
+pub mod plain;
 pub mod plan;
 pub mod pool;
 pub mod predictor;

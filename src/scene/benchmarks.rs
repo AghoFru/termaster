@@ -57,12 +57,18 @@ impl SceneFile {
 }
 
 pub fn cube_benchmark() -> SceneFile {
-    let side = 4;
+    return torus_field(4, 4.0);
+}
+
+/// A cube of `side`^3 filled tori around `z_center`. `cube_benchmark` is `torus_field(4, 4.0)`.
+pub fn torus_field(
+    side: usize,
+    z_center: f32,
+) -> SceneFile {
     let cube_count = side * side * side;
     let mut objects = Vec::with_capacity(cube_count);
 
     let spacing = 0.64;
-    let z_center = 4.0;
     let center_offset = (side as f32 - 1.0) / 2.0;
     /*
     let shape = Shape::Triangle {

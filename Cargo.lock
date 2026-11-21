@@ -1465,6 +1465,7 @@ dependencies = [
  "crossterm",
  "glam",
  "indicatif",
+ "libc",
  "rand 0.10.1",
  "ratatui",
  "serde",
