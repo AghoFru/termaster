@@ -24,6 +24,7 @@ impl Presenter for CheckingPresenter {
         key: &FrameKey,
         frame: &FrameBuffer,
         _hud: &str,
+        _version: u64,
     ) -> std::io::Result<()> {
         let never = AtomicBool::new(false);
         self.reference.render(key, &mut self.scratch, &never);
@@ -86,6 +87,7 @@ fn run_engine(model: impl FnOnce(&[TraceEvent]) -> ModelKind) -> (CheckingPresen
         hud: true,
         start,
         log_records: 4096,
+        initial: WorldState::default(),
     };
     let engine = SpecEngine::new(scene, presenter, rx, tx.clone(), config);
     let stop = AtomicBool::new(false);
@@ -194,6 +196,7 @@ fn queued_inputs_coalesce_into_one_present() {
         hud: false,
         start,
         log_records: 64,
+        initial: WorldState::default(),
     };
     let engine = SpecEngine::new(scene, presenter, rx, tx.clone(), config);
     for _ in 0..6 {

@@ -1,8 +1,10 @@
+use crate::game::snake::SnakeState;
 use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 
 /// One user control. Each key event maps to at most one action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Action {
     YawLeft,
     YawRight,
@@ -13,10 +15,12 @@ pub enum Action {
     PanLeft,
     PanRight,
     TogglePause,
+    TurnLeft,
+    TurnRight,
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 11] = [
         Action::YawLeft,
         Action::YawRight,
         Action::PitchUp,
@@ -26,6 +30,8 @@ impl Action {
         Action::PanLeft,
         Action::PanRight,
         Action::TogglePause,
+        Action::TurnLeft,
+        Action::TurnRight,
     ];
 
     pub fn index(self) -> usize {
@@ -57,6 +63,8 @@ pub struct WorldState {
     pub pitch_steps: i16,
     pub dolly_steps: i16,
     pub pan_steps: i16,
+    /// Set in the snake game. The camera actions do nothing there, the turns steer.
+    pub snake: Option<SnakeState>,
 }
 
 impl WorldState {
@@ -66,6 +74,15 @@ impl WorldState {
         action: Action,
     ) -> WorldState {
         let mut next = self;
+        if let Some(snake) = self.snake {
+            match action {
+                Action::TurnLeft => next.snake = Some(snake.turn(false)),
+                Action::TurnRight => next.snake = Some(snake.turn(true)),
+                Action::TogglePause => next.paused = !self.paused,
+                _ => {}
+            }
+            return next;
+        }
         match action {
             Action::YawLeft => next.yaw_steps = wrap_yaw(self.yaw_steps - 1),
             Action::YawRight => next.yaw_steps = wrap_yaw(self.yaw_steps + 1),
@@ -84,6 +101,7 @@ impl WorldState {
             Action::PanLeft => next.pan_steps = clamp_step(self.pan_steps - 1, PAN_LIMIT_STEPS),
             Action::PanRight => next.pan_steps = clamp_step(self.pan_steps + 1, PAN_LIMIT_STEPS),
             Action::TogglePause => next.paused = !self.paused,
+            Action::TurnLeft | Action::TurnRight => {}
         }
         return next;
     }
@@ -95,6 +113,7 @@ impl WorldState {
         }
         let mut next = self;
         next.anim_tick += 1;
+        next.snake = self.snake.map(SnakeState::tick);
         return next;
     }
 
@@ -172,6 +191,20 @@ mod tests {
         assert_eq!(
             state.apply(Action::YawLeft).tick(),
             state.tick().apply(Action::YawLeft)
+        );
+    }
+
+    #[test]
+    fn camera_keys_do_nothing_in_the_snake_game() {
+        let state = WorldState {
+            snake: Some(SnakeState::new(1)),
+            ..WorldState::default()
+        };
+        assert_eq!(state.apply(Action::YawLeft), state);
+        assert_ne!(state.apply(Action::TurnLeft), state);
+        assert_eq!(
+            WorldState::default().apply(Action::TurnLeft),
+            WorldState::default()
         );
     }
 

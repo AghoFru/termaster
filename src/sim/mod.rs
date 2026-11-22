@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod cache;
+pub mod clock;
 pub mod metrics;
 pub mod plain;
 pub mod plan;
@@ -14,3 +15,4 @@ pub mod rng;
 pub mod spec;
 pub mod state;
 pub mod trace;
+pub mod workload;

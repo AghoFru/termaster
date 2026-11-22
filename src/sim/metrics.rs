@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 /// How the engine got the frame it presented.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FrameSource {
     /// A finished speculative or cached frame was ready.
     Hit,
@@ -14,7 +14,7 @@ pub enum FrameSource {
 }
 
 /// What made the state change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Cause {
     Input,
     Tick,
@@ -22,6 +22,9 @@ pub enum Cause {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PresentRecord {
+    /// The frame is ready: found, waited for, or rendered. Presenting starts now.
+    pub ready_at: Instant,
+    /// The presenter returned: for a terminal, the bytes are written and flushed.
     pub at: Instant,
     pub version: u64,
     /// Animation tick and pause flag of the presented state, for frame-time measurement.
@@ -200,6 +203,59 @@ pub fn summarize(log: &RunLog) -> Summary {
     return summary;
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InputJson {
+    pub at_ns: u64,
+    pub version: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PresentJson {
+    pub ready_ns: u64,
+    pub flushed_ns: u64,
+    pub version: u64,
+    pub source: FrameSource,
+    pub cause: Cause,
+}
+
+/// A run log with times on the shared `mono_ns` clock, for joining with other processes.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RunLogJson {
+    pub inputs: Vec<InputJson>,
+    pub presents: Vec<PresentJson>,
+    pub dropped_records: u64,
+}
+
+impl RunLog {
+    pub fn to_json(
+        &self,
+        clock: &crate::sim::clock::ClockMap,
+    ) -> RunLogJson {
+        return RunLogJson {
+            inputs: self
+                .inputs
+                .iter()
+                .map(|input| InputJson {
+                    at_ns: clock.to_ns(input.at),
+                    version: input.version,
+                })
+                .collect(),
+            presents: self
+                .presents
+                .iter()
+                .map(|present| PresentJson {
+                    ready_ns: clock.to_ns(present.ready_at),
+                    flushed_ns: clock.to_ns(present.at),
+                    version: present.version,
+                    source: present.source,
+                    cause: present.cause,
+                })
+                .collect(),
+            dropped_records: self.dropped_records,
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +275,7 @@ mod tests {
         });
         for (at, version) in [(0, 1), (15, 1), (30, 3)] {
             log.present(PresentRecord {
+                ready_at: ms(at),
                 at: ms(at),
                 version,
                 anim_tick: version,
@@ -250,6 +307,7 @@ mod tests {
         ];
         for (version, (at, tick, paused)) in frames.into_iter().enumerate() {
             log.present(PresentRecord {
+                ready_at: start + Duration::from_millis(at),
                 at: start + Duration::from_millis(at),
                 version: version as u64 + 1,
                 anim_tick: tick,
@@ -268,6 +326,7 @@ mod tests {
         let mut log = RunLog::with_capacity(2);
         for version in 0..10 {
             log.present(PresentRecord {
+                ready_at: Instant::now(),
                 at: Instant::now(),
                 version,
                 anim_tick: version,

@@ -367,6 +367,15 @@ impl PolyGroups {
         self.group_center_z[group] += (center.z - self.group_center_z[group]) / count;
     }
 
+    /// Point range (start, length) of every object, in build order.
+    pub fn object_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        return self
+            .object_start
+            .iter()
+            .copied()
+            .zip(self.object_len.iter().copied());
+    }
+
     pub fn group_count(&self) -> usize {
         return self.group_object_start.len();
     }

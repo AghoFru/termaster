@@ -2,6 +2,8 @@ use crate::sim::pool::{EngineMsg, InputEvent};
 use crate::sim::predictor::{InputContext, OUTCOMES, OutcomeModel, OutcomeProbs, outcome_index};
 use crate::sim::rng::SplitMix;
 use crate::sim::state::Action;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -105,7 +107,65 @@ fn opposite(action: Action) -> Action {
         Action::PanLeft => Action::PanRight,
         Action::PanRight => Action::PanLeft,
         Action::TogglePause => Action::TogglePause,
+        Action::TurnLeft => Action::TurnRight,
+        Action::TurnRight => Action::TurnLeft,
     };
+}
+
+#[derive(Serialize, Deserialize)]
+struct TraceRecord {
+    offset_us: u64,
+    action: Action,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TraceFile {
+    events: Vec<TraceRecord>,
+}
+
+/// Writes a trace as JSON, for replay with `--trace`.
+pub fn save_trace(
+    path: &Path,
+    trace: &[TraceEvent],
+) -> color_eyre::Result<()> {
+    let file = TraceFile {
+        events: trace
+            .iter()
+            .map(|event| TraceRecord {
+                offset_us: event.offset.as_micros() as u64,
+                action: event.action,
+            })
+            .collect(),
+    };
+    std::fs::write(path, serde_json::to_string(&file)?)?;
+    return Ok(());
+}
+
+/// Reads a trace written by `save_trace`. Fails on unsorted or oversized traces.
+pub fn load_trace(path: &Path) -> color_eyre::Result<Vec<TraceEvent>> {
+    let file: TraceFile = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    if file.events.len() > MAX_TRACE_EVENTS {
+        return Err(color_eyre::eyre::eyre!(
+            "trace has more than {MAX_TRACE_EVENTS} events"
+        ));
+    }
+    let trace: Vec<TraceEvent> = file
+        .events
+        .into_iter()
+        .map(|record| TraceEvent {
+            offset: Duration::from_micros(record.offset_us),
+            action: record.action,
+        })
+        .collect();
+    if !trace
+        .windows(2)
+        .all(|pair| pair[0].offset <= pair[1].offset)
+    {
+        return Err(color_eyre::eyre::eyre!(
+            "trace events are not in time order"
+        ));
+    }
+    return Ok(trace);
 }
 
 /// Sends the trace in real time. Each event carries the instant it was actually sent.
@@ -194,6 +254,22 @@ mod tests {
         assert!(trace.iter().all(|event| event.offset < length));
         assert_eq!(trace, human_like_trace(11, length));
         assert_ne!(trace, human_like_trace(12, length));
+    }
+
+    #[test]
+    fn trace_file_round_trips() {
+        let trace = human_like_trace(5, Duration::from_secs(5));
+        let dir = std::env::temp_dir().join(format!("termaster-trace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trace.json");
+        save_trace(&path, &trace).unwrap();
+        let loaded = load_trace(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded.len(), trace.len());
+        for (a, b) in loaded.iter().zip(&trace) {
+            assert_eq!(a.action, b.action);
+            assert_eq!(a.offset.as_micros(), b.offset.as_micros());
+        }
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub struct SpecConfig {
     /// Tick 0 starts here. The bench replay uses the same instant.
     pub start: Instant,
     pub log_records: usize,
+    pub initial: WorldState,
 }
 
 struct InflightJob {
@@ -129,7 +130,7 @@ impl<P: Presenter> SpecEngine<P> {
             predictor: Predictor::new(),
             model: config.model,
             context: InputContext::default(),
-            state: WorldState::default(),
+            state: config.initial,
             version: 0,
             window_tick: 0,
             window_action: None,
@@ -283,7 +284,7 @@ impl<P: Presenter> SpecEngine<P> {
 
     fn on_rendered(
         &mut self,
-        done: RenderDone,
+        done: Box<RenderDone>,
     ) {
         self.inflight.retain(|job| job.job_id != done.job_id);
         if done.outcome == RenderOutcome::Cancelled {
@@ -292,6 +293,7 @@ impl<P: Presenter> SpecEngine<P> {
         }
         // Exponential average; one slow frame moves the estimate by a fifth.
         self.render_estimate = (self.render_estimate * 4 + done.render_time) / 5;
+        let done = *done;
         if let Some(old) = self.cache.insert(done.key, done.frame) {
             self.free.push(old);
         }
@@ -360,8 +362,11 @@ impl<P: Presenter> SpecEngine<P> {
             return Err(std::io::Error::other("rendered frame left the cache"));
         };
         debug_assert_eq!(frame.size(), (key.width, key.height));
-        self.presenter.present(&key, frame, &self.hud_text)?;
+        let ready_at = Instant::now();
+        self.presenter
+            .present(&key, frame, &self.hud_text, self.version)?;
         self.log.present(PresentRecord {
+            ready_at,
             at: Instant::now(),
             version: self.version,
             anim_tick: self.state.anim_tick,

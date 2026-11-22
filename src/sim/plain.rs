@@ -23,6 +23,7 @@ pub struct PlainConfig {
     pub render_loop: PlainLoop,
     pub start: Instant,
     pub log_records: usize,
+    pub initial: WorldState,
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +50,7 @@ pub fn run_plain<P: Presenter + Send>(
 ) -> std::io::Result<(RunLog, P)> {
     let shared = Shared {
         latest: Mutex::new(Published {
-            state: WorldState::default(),
+            state: config.initial,
             version: 0,
             cause: Cause::Tick,
         }),
@@ -81,7 +82,7 @@ fn state_thread(
     stop: &AtomicBool,
 ) -> RunLog {
     let mut log = RunLog::with_capacity(config.log_records);
-    let mut state = WorldState::default();
+    let mut state = config.initial;
     let mut version = 0;
     let mut next_tick = config.start + config.tick;
     let mut rates = RateCounter::new();
@@ -170,8 +171,10 @@ fn render_thread<P: Presenter>(
         rates.frame();
         rates.tps = shared.ticks_per_second.load(Ordering::Relaxed);
         rates.write_lines(&mut hud);
-        presenter.present(&key, &frame, &hud)?;
+        let ready_at = Instant::now();
+        presenter.present(&key, &frame, &hud, published.version)?;
         log.present(PresentRecord {
+            ready_at,
             at: Instant::now(),
             version: published.version,
             anim_tick: published.state.anim_tick,

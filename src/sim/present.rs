@@ -11,12 +11,14 @@ pub trait Presenter {
     /// Size of the output in terminal cells.
     fn viewport(&mut self) -> (u16, u16);
 
-    /// Shows `frame`, which was rendered for `key`, with `hud` lines on top.
+    /// Shows `frame`, which was rendered for `key`, with `hud` lines on top. `version`
+    /// counts state changes and identifies the frame on screen.
     fn present(
         &mut self,
         key: &FrameKey,
         frame: &FrameBuffer,
         hud: &str,
+        version: u64,
     ) -> std::io::Result<()>;
 }
 
@@ -49,6 +51,7 @@ impl Presenter for SinkPresenter {
         _key: &FrameKey,
         frame: &FrameBuffer,
         hud: &str,
+        _version: u64,
     ) -> std::io::Result<()> {
         draw_into(&mut self.buffer, frame, hud);
         self.presents += 1;
@@ -68,6 +71,28 @@ pub fn draw_into(
         }
         buffer.set_string(0, row as u16, line, Style::default());
     }
+}
+
+/// Width of the frame id written by `draw_frame_id`.
+pub const FRAME_ID_DIGITS: usize = 10;
+
+/// Writes `version` in the last cells of the last row. Terminal output goes in row-major
+/// order, so once a reader sees the new id, it has parsed the whole frame before it.
+pub fn draw_frame_id(
+    buffer: &mut Buffer,
+    version: u64,
+) {
+    let area = buffer.area;
+    if area.width as usize <= FRAME_ID_DIGITS || area.height == 0 {
+        return;
+    }
+    let text = format!(
+        "{:0width$}",
+        version % 10u64.pow(FRAME_ID_DIGITS as u32),
+        width = FRAME_ID_DIGITS
+    );
+    let x = area.width - FRAME_ID_DIGITS as u16;
+    buffer.set_string(x, area.height - 1, text, Style::default());
 }
 
 /// Counts presents and ticks per second for the FPS and TPS lines.

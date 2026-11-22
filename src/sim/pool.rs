@@ -29,7 +29,8 @@ pub struct RenderDone {
 /// Everything the engine thread waits on arrives on one channel.
 pub enum EngineMsg {
     Input(InputEvent),
-    Rendered(RenderDone),
+    /// Boxed: a frame key holds the whole world state and would bloat every input message.
+    Rendered(Box<RenderDone>),
 }
 
 pub struct Job {
@@ -134,7 +135,7 @@ fn worker_loop(
             render_time: started.elapsed(),
             job_id,
         };
-        if results.send(EngineMsg::Rendered(done)).is_err() {
+        if results.send(EngineMsg::Rendered(Box::new(done))).is_err() {
             return;
         }
     }

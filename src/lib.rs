@@ -1,5 +1,6 @@
 pub mod captions;
 pub mod export;
+pub mod game;
 pub mod geometry;
 pub mod groups;
 pub mod points;

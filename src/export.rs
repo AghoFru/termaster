@@ -1,14 +1,18 @@
-use crate::captions::draw_scene_overlay;
-use crate::geometry::{EdgePool, FrameBuffer, LightPool, TrianglePool};
-use crate::groups::{PolyGroups, update_groups_serial};
-use crate::points::PointPool;
-use crate::scene::{SceneFile, build_runtime_scene};
-use crate::world;
+use crate::geometry::FrameBuffer;
+use crate::sim::render::{Renderer, SceneStatic};
+use crate::sim::state::{FrameKey, WorldState};
+use crate::sim::trace::TraceEvent;
+use crate::sim::workload::Workload;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+/// Engine tick, used to place trace inputs on export frames.
+const EXPORT_TICK: Duration = Duration::from_millis(32);
 
 pub struct ExportConfig {
     seconds: u32,
@@ -55,6 +59,12 @@ impl ExportConfig {
     }
 }
 
+impl ExportConfig {
+    pub fn seconds(&self) -> u64 {
+        return self.seconds as u64;
+    }
+}
+
 impl ExportFormat {
     fn from_path(path: &Path) -> color_eyre::Result<Self> {
         let extension = path
@@ -74,33 +84,24 @@ impl ExportFormat {
     }
 }
 
+/// Renders `seconds * fps` frames through the normal engine renderer, one engine tick per
+/// frame. The inputs of `trace` apply at their times, so a game export shows real play.
 pub fn export_frames(
-    scene: &SceneFile,
+    workload: &Workload,
+    trace: &[TraceEvent],
     config: ExportConfig,
 ) -> color_eyre::Result<()> {
     validate_frame_dir(&config.output_dir)?;
     std::fs::create_dir_all(&config.output_dir)?;
 
-    let (point_pool, edge_pool, triangle_pool, poly_groups, light_pool) =
-        build_runtime_scene(scene)?;
+    let scene = SceneStatic::from_scene_file(&workload.scene)?;
     let total_frames = config.seconds * config.fps;
+    let states = export_states(workload.initial, trace, total_frames as usize);
     let render_progress = export_progress_bar(total_frames, "rendering frames")?;
     let render_threads = config.render_threads.min(total_frames.max(1) as usize);
 
     println!("rendering {total_frames} frames with {render_threads} thread(s)");
-
-    render_export_frame_chunks(
-        scene,
-        &config,
-        total_frames,
-        render_threads,
-        &point_pool,
-        &edge_pool,
-        &triangle_pool,
-        &poly_groups,
-        &light_pool,
-        &render_progress,
-    )?;
+    render_export_frame_chunks(&scene, &states, &config, render_threads, &render_progress)?;
 
     render_progress.finish_with_message("rendered frames");
     println!(
@@ -121,39 +122,46 @@ pub fn export_frames(
     return Ok(());
 }
 
+/// The state of each frame: frame `i` shows tick `i + 1`, as the old export loop did.
+fn export_states(
+    initial: WorldState,
+    trace: &[TraceEvent],
+    frames: usize,
+) -> Vec<WorldState> {
+    let mut states = Vec::with_capacity(frames);
+    let mut state = initial;
+    let mut next = 0;
+    for frame in 0..frames {
+        let tick_at = EXPORT_TICK * (frame as u32 + 1);
+        while next < trace.len() && trace[next].offset < tick_at {
+            state = state.apply(trace[next].action);
+            next += 1;
+        }
+        state = state.tick();
+        states.push(state);
+    }
+    return states;
+}
+
 fn render_export_frame_chunks(
-    scene: &SceneFile,
+    scene: &Arc<SceneStatic>,
+    states: &[WorldState],
     config: &ExportConfig,
-    total_frames: u32,
     render_threads: usize,
-    point_pool: &PointPool,
-    edge_pool: &EdgePool,
-    triangle_pool: &TrianglePool,
-    poly_groups: &PolyGroups,
-    light_pool: &LightPool,
     render_progress: &ProgressBar,
 ) -> color_eyre::Result<()> {
+    let total = states.len();
     std::thread::scope(|scope| -> color_eyre::Result<()> {
         let mut handles = Vec::with_capacity(render_threads);
 
         for thread_index in 0..render_threads {
-            let start_frame = thread_index as u32 * total_frames / render_threads as u32;
-            let end_frame = (thread_index as u32 + 1) * total_frames / render_threads as u32;
+            let start = thread_index * total / render_threads;
+            let end = (thread_index + 1) * total / render_threads;
             let progress = render_progress.clone();
+            let scene = scene.clone();
 
             handles.push(scope.spawn(move || {
-                render_export_frame_range(
-                    scene,
-                    config,
-                    start_frame,
-                    end_frame,
-                    point_pool,
-                    edge_pool,
-                    triangle_pool,
-                    poly_groups,
-                    light_pool,
-                    &progress,
-                )
+                render_export_frame_range(scene, &states[start..end], start, config, &progress)
             }));
         }
 
@@ -168,42 +176,24 @@ fn render_export_frame_chunks(
 }
 
 fn render_export_frame_range(
-    scene: &SceneFile,
+    scene: Arc<SceneStatic>,
+    states: &[WorldState],
+    first_frame: usize,
     config: &ExportConfig,
-    start_frame: u32,
-    end_frame: u32,
-    point_pool: &PointPool,
-    edge_pool: &EdgePool,
-    triangle_pool: &TrianglePool,
-    poly_groups: &PolyGroups,
-    light_pool: &LightPool,
     render_progress: &ProgressBar,
 ) -> color_eyre::Result<()> {
-    let mut point_pool = point_pool.clone();
-    let mut poly_groups = poly_groups.clone();
+    let mut renderer = Renderer::new(scene);
     let mut frame_buffer = FrameBuffer::new();
-    frame_buffer.resize(config.width, config.height);
+    let never_cancel = AtomicBool::new(false);
 
-    let camera_pos = world::CameraPos {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-    let screen_width = config.width as f32 * 2.0;
-    let screen_height = config.height as f32 * 4.0;
-
-    for _ in 0..start_frame {
-        update_groups_serial(&mut poly_groups, &mut point_pool);
-    }
-
-    for frame in start_frame..end_frame {
-        update_groups_serial(&mut poly_groups, &mut point_pool);
-        point_pool.world_to_screen(camera_pos, screen_width, screen_height);
-        frame_buffer.clear();
-        triangle_pool.draw(&mut frame_buffer, &point_pool, light_pool);
-        edge_pool.draw_wire(&mut frame_buffer, &point_pool);
-        draw_scene_overlay(&mut frame_buffer, scene.caption.as_ref());
-
+    for (offset, state) in states.iter().enumerate() {
+        let key = FrameKey {
+            state: *state,
+            width: config.width,
+            height: config.height,
+        };
+        renderer.render(&key, &mut frame_buffer, &never_cancel);
+        let frame = first_frame + offset;
         let path = config.output_dir.join(format!("frame_{frame:06}.ppm"));
         frame_buffer.write_ppm(path, config.pixel_scale)?;
         render_progress.inc(1);

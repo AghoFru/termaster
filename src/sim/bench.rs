@@ -2,9 +2,6 @@
 //! headless, and reports latency, frame times, hit share, CPU, and memory.
 
 use crate::geometry::FrameBuffer;
-use crate::scene::{
-    SceneFile, cube_benchmark, magnolia_get_well_scene, spinning_donut_scene, torus_field,
-};
 use crate::sim::metrics::{RunLog, Summary, summarize};
 use crate::sim::plain::{PlainConfig, PlainLoop, run_plain};
 use crate::sim::plan::PlanLimits;
@@ -13,7 +10,8 @@ use crate::sim::present::SinkPresenter;
 use crate::sim::render::{Renderer, SceneStatic};
 use crate::sim::spec::{ModelKind, SpecConfig, SpecEngine};
 use crate::sim::state::{FrameKey, WorldState};
-use crate::sim::trace::{Oracle, human_like_trace, replay};
+use crate::sim::trace::{Oracle, TraceEvent, load_trace, replay};
+use crate::sim::workload::{Workload, default_trace, workload};
 use color_eyre::eyre::{WrapErr, eyre};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -26,7 +24,7 @@ const RESULT_PREFIX: &str = "BENCH-RESULT ";
 const TICK: Duration = Duration::from_millis(32);
 const LOG_RECORDS: usize = 1 << 17;
 const MAX_SECONDS: u64 = 600;
-const DEFAULT_SCENES: &str = "donut,magnolia,torus-field-large";
+const DEFAULT_SCENES: &str = "snake,donut,magnolia,torus-field-large";
 const DEFAULT_ARMS: &str =
     "plain-spin,plain,predict,perfect,forced-20,forced-40,forced-60,forced-80";
 
@@ -68,6 +66,7 @@ struct BenchArgs {
     scenes: Vec<String>,
     arms: Vec<String>,
     mesh: String,
+    trace: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +140,10 @@ fn parse_args(args: &[String]) -> color_eyre::Result<BenchArgs> {
         scenes: list(flag(args, "--scenes", DEFAULT_SCENES.to_string())?),
         arms: list(flag(args, "--arms", DEFAULT_ARMS.to_string())?),
         mesh: flag(args, "--mesh", "assets/magnolia.obj".to_string())?,
+        trace: args
+            .iter()
+            .position(|arg| arg == "--trace")
+            .and_then(|i| args.get(i + 1).cloned()),
     };
     if !(1..=MAX_SECONDS).contains(&parsed.seconds) {
         return Err(eyre!("--seconds must be 1 to {MAX_SECONDS}"));
@@ -152,21 +155,6 @@ fn parse_args(args: &[String]) -> color_eyre::Result<BenchArgs> {
         Arm::parse(arm)?;
     }
     return Ok(parsed);
-}
-
-fn scene_file(
-    name: &str,
-    mesh: &str,
-) -> color_eyre::Result<SceneFile> {
-    return match name {
-        "magnolia" => Ok(magnolia_get_well_scene(mesh)),
-        "donut" => Ok(spinning_donut_scene()),
-        "torus-field" => Ok(cube_benchmark()),
-        "torus-field-large" => Ok(torus_field(12, 6.0)),
-        _ => Err(eyre!(
-            "unknown scene {name:?}; use magnolia, donut, torus-field, or torus-field-large"
-        )),
-    };
 }
 
 fn spawn_child(
@@ -184,6 +172,7 @@ fn spawn_child(
         .args(["--width", &args.width.to_string()])
         .args(["--height", &args.height.to_string()])
         .args(["--seed", &args.seed.to_string()])
+        .args(args.trace.iter().flat_map(|t| ["--trace", t.as_str()]))
         .output()
         .wrap_err("start bench child")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -204,14 +193,15 @@ fn run_child(args: &BenchArgs) -> color_eyre::Result<ArmResult> {
     let scene_name = args.scenes.first().ok_or_else(|| eyre!("no scene"))?;
     let arm_name = args.arms.first().ok_or_else(|| eyre!("no arm"))?;
     let arm = Arm::parse(arm_name)?;
-    let scene = SceneStatic::from_scene_file(&scene_file(scene_name, &args.mesh)?)?;
-    let single_render_ms = single_render_ms(&scene, args.width, args.height);
-    let trace = human_like_trace(args.seed, Duration::from_secs(args.seconds));
+    let loaded = workload(scene_name, &args.mesh)?;
+    let scene = SceneStatic::from_scene_file(&loaded.scene)?;
+    let single_render_ms = single_render_ms(&scene, &loaded, args.width, args.height);
+    let trace = bench_trace(args, &loaded)?;
 
     let rss_start_mb = resident_mb()?;
     let cpu_start = cpu_time();
     let wall_start = Instant::now();
-    let log = run_arm(&scene, arm, &trace, args)?;
+    let log = run_arm(&scene, &loaded, arm, &trace, args)?;
     let cpu_cores = (cpu_time() - cpu_start).as_secs_f64() / wall_start.elapsed().as_secs_f64();
     let rss_end_mb = resident_mb()?;
 
@@ -233,10 +223,36 @@ fn run_child(args: &BenchArgs) -> color_eyre::Result<ArmResult> {
     });
 }
 
+/// The trace file from `--trace`, or the workload's default trace.
+pub fn bench_trace_for(
+    trace_path: Option<&str>,
+    loaded: &Workload,
+    seed: u64,
+    seconds: u64,
+) -> color_eyre::Result<Vec<TraceEvent>> {
+    if let Some(path) = trace_path {
+        return load_trace(std::path::Path::new(path));
+    }
+    return Ok(default_trace(
+        loaded,
+        seed,
+        Duration::from_secs(seconds),
+        TICK,
+    ));
+}
+
+fn bench_trace(
+    args: &BenchArgs,
+    loaded: &Workload,
+) -> color_eyre::Result<Vec<TraceEvent>> {
+    return bench_trace_for(args.trace.as_deref(), loaded, args.seed, args.seconds);
+}
+
 fn run_arm(
     scene: &Arc<SceneStatic>,
+    loaded: &Workload,
     arm: Arm,
-    trace: &[crate::sim::trace::TraceEvent],
+    trace: &[TraceEvent],
     args: &BenchArgs,
 ) -> color_eyre::Result<RunLog> {
     let (tx, rx) = sync_channel(ENGINE_CHANNEL_CAPACITY);
@@ -264,6 +280,7 @@ fn run_arm(
                     render_loop,
                     start,
                     log_records: LOG_RECORDS,
+                    initial: loaded.initial,
                 };
                 run_plain(scene.clone(), presenter, rx, config, &stop)?
             }
@@ -278,7 +295,7 @@ fn run_arm(
                     },
                     _ => unreachable!("plain arms are handled above"),
                 };
-                let config = spec_config(args.workers, model, start);
+                let config = spec_config(args.workers, model, start, loaded.initial);
                 let engine = SpecEngine::new(scene.clone(), presenter, rx, tx.clone(), config);
                 engine.run(&stop)?
             }
@@ -295,6 +312,7 @@ pub fn spec_config(
     workers: usize,
     model: ModelKind,
     start: Instant,
+    initial: WorldState,
 ) -> SpecConfig {
     return SpecConfig {
         workers,
@@ -309,12 +327,14 @@ pub fn spec_config(
         hud: false,
         start,
         log_records: LOG_RECORDS,
+        initial,
     };
 }
 
 /// Median time of one frame on one core: the workload size of the scene.
 fn single_render_ms(
     scene: &Arc<SceneStatic>,
+    loaded: &Workload,
     width: u16,
     height: u16,
 ) -> f64 {
@@ -324,10 +344,7 @@ fn single_render_ms(
     let mut times: Vec<f64> = (0..21u64)
         .map(|tick| {
             let key = FrameKey {
-                state: WorldState {
-                    anim_tick: tick * 7,
-                    ..WorldState::default()
-                },
+                state: (0..tick * 7).fold(loaded.initial, |state, _| state.tick()),
                 width,
                 height,
             };

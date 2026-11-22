@@ -1,4 +1,5 @@
 use crate::captions::{SceneCaption, draw_scene_overlay};
+use crate::game::scene::place_snake;
 use crate::geometry::{EdgePool, FrameBuffer, LightPool, TrianglePool};
 use crate::groups::PolyGroups;
 use crate::points::PointPool;
@@ -91,10 +92,15 @@ impl Renderer {
         cancel: &AtomicBool,
     ) -> RenderOutcome {
         let scene = &*self.scene;
-        let transform = key.state.user_transform(scene.pivot);
-        scene
-            .groups
-            .apply_tick(key.state.anim_tick, transform, &mut self.points);
+        match &key.state.snake {
+            Some(snake) => place_snake(&scene.groups, snake, key.state.anim_tick, &mut self.points),
+            None => {
+                let transform = key.state.user_transform(scene.pivot);
+                scene
+                    .groups
+                    .apply_tick(key.state.anim_tick, transform, &mut self.points);
+            }
+        }
 
         let origin = CameraPos {
             x: 0.0,
