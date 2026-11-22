@@ -455,7 +455,8 @@ impl Host {
         let msg = HostMsg::Frame { id, state, base };
         if self.send(msg, self.diff.clone(), true) {
             self.next_frame = self.next_frame.wrapping_add(1).max(1);
-            self.store.insert(id, state, self.cells.clone(), base);
+            let pinned: Vec<u32> = base.into_iter().collect();
+            self.store.insert(id, state, self.cells.clone(), &pinned);
         }
     }
 

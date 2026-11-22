@@ -30,6 +30,9 @@ const HISTORY_WINDOWS: usize = 1024;
 const DISPLAYED_STATES: usize = 1024;
 const EVENT_QUEUE: usize = 1024;
 const PINGS: usize = 5;
+/// Recently shown frames stay in the store: the host names one as a diff base up to a round
+/// trip later, and the client may have shown many frames since.
+const PINNED_SHOWN: usize = 16;
 
 enum ClientEvent {
     Key(Action, Instant),
@@ -260,6 +263,7 @@ struct Session<'t> {
     version: u64,
     shown_version: u64,
     shown_frame: Option<u32>,
+    recent_shown: VecDeque<u32>,
     /// Cause of a state change still waiting for its frame.
     waiting: Option<Cause>,
     store: FrameStore,
@@ -288,6 +292,7 @@ impl<'t> Session<'t> {
             version: 0,
             shown_version: 0,
             shown_frame: None,
+            recent_shown: VecDeque::with_capacity(PINNED_SHOWN),
             waiting: Some(Cause::Tick),
             store: FrameStore::new(STORE_FRAMES),
             history: VecDeque::from([(0, initial)]),
@@ -421,7 +426,8 @@ impl<'t> Session<'t> {
                     return Ok(());
                 };
                 self.stats.frames_received += 1;
-                self.store.insert(id, state, cells, self.shown_frame);
+                let pinned: Vec<u32> = self.recent_shown.iter().copied().collect();
+                self.store.insert(id, state, cells, &pinned);
                 if let Some(cause) = self.waiting
                     && state == self.state
                 {
@@ -488,6 +494,12 @@ impl<'t> Session<'t> {
             cause,
         });
         self.shown_frame = Some(id);
+        if self.recent_shown.back() != Some(&id) {
+            if self.recent_shown.len() >= PINNED_SHOWN {
+                self.recent_shown.pop_front();
+            }
+            self.recent_shown.push_back(id);
+        }
         self.shown_version = version;
         self.waiting = None;
         self.remember_displayed(hash);

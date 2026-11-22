@@ -17,20 +17,20 @@ impl FrameStore {
         };
     }
 
-    /// Adds a frame. At capacity the oldest frame goes, except `pinned` (the frame on
-    /// screen, which later diffs may use as a base).
+    /// Adds a frame. At capacity the oldest frame goes, except the `pinned` ids: frames that
+    /// were on screen recently, which the host may still use as a diff base.
     pub fn insert(
         &mut self,
         id: u32,
         state: WorldState,
         cells: Vec<u8>,
-        pinned: Option<u32>,
+        pinned: &[u32],
     ) {
         if self.frames.len() >= self.capacity {
             let victim = self
                 .frames
                 .iter()
-                .position(|(old, _, _)| Some(*old) != pinned)
+                .position(|(old, _, _)| !pinned.contains(old))
                 .unwrap_or(0);
             self.frames.remove(victim);
         }
@@ -91,13 +91,28 @@ mod tests {
     #[test]
     fn evicts_oldest_but_keeps_the_pinned_frame() {
         let mut store = FrameStore::new(2);
-        store.insert(1, state(1), vec![1], None);
-        store.insert(2, state(2), vec![2], None);
-        store.insert(3, state(3), vec![3], Some(1));
+        store.insert(1, state(1), vec![1], &[]);
+        store.insert(2, state(2), vec![2], &[]);
+        store.insert(3, state(3), vec![3], &[1]);
         assert_eq!(store.len(), 2);
         assert!(store.get(1).is_some());
         assert!(store.get(2).is_none());
         assert_eq!(store.find_state(&state(3)), Some(3));
         assert!(!store.contains_state(&state(2)));
+    }
+
+    #[test]
+    fn an_old_shown_frame_survives_many_inserts() {
+        // Regression: the client stayed on frame 1 while 200 frames arrived, then moved on.
+        // The host can still name frame 1 as a base for one round trip.
+        let mut store = FrameStore::new(8);
+        store.insert(1, state(1), vec![1], &[]);
+        for id in 2..200 {
+            store.insert(id, state(id as u64), vec![0], &[1]);
+        }
+        store.insert(200, state(200), vec![0], &[199, 1]);
+        store.insert(201, state(201), vec![0], &[200, 199, 1]);
+        assert!(store.get(1).is_some());
+        assert!(store.len() <= 8);
     }
 }

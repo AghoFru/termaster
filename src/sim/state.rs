@@ -209,6 +209,14 @@ mod tests {
     }
 
     #[test]
+    fn state_stays_small_and_on_the_stack() {
+        // Speculation copies the state for every branch, so it must stay a small value.
+        let size = std::mem::size_of::<WorldState>();
+        eprintln!("WorldState is {size} bytes");
+        assert!(size <= 192, "WorldState grew to {size} bytes");
+    }
+
+    #[test]
     fn action_index_round_trips() {
         for action in Action::ALL {
             assert_eq!(Action::from_index(action.index()), Some(action));
