@@ -14,6 +14,7 @@ glam = { version = "0.32.1", features = ["serde"] }
 indicatif = "0.17.9"
 libc = "0.2"
 alacritty_terminal = "0.26"
+miniz_oxide = "0.8"
 ratatui = "0.30.0"
 rand= "0.10.1"
 serde={version = "1.0.228", features = ["derive"] }

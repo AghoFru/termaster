@@ -16,6 +16,7 @@ use termaster::export::{ExportConfig, export_frames};
 use termaster::geometry::FrameBuffer;
 use termaster::remote::bench::bench_remote_main;
 use termaster::remote::client::client_main;
+use termaster::remote::delay::delay_pipe_main;
 use termaster::remote::host::serve_main;
 use termaster::scene::save_scene;
 use termaster::sim::bench::{bench_main, bench_trace_for, spec_config};
@@ -83,6 +84,7 @@ fn main() -> color_eyre::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("serve") => return serve_main(&args),
         Some("client") => return client_main(&args),
+        Some("delay-pipe") => return delay_pipe_main(&args),
         _ => {}
     }
     let options = AppOptions::parse(&args)?;

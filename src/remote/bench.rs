@@ -191,14 +191,32 @@ fn set_link(
     return Ok(());
 }
 
-/// The program and arguments that run `remote` on the host: over ssh, or locally by `sh`.
+/// The program and arguments that run `remote` on the host: over ssh, or locally by `sh`
+/// behind an app-layer delay of half the round trip each way.
 fn transport(
     args: &Args,
     remote: &str,
     tty: bool,
+    rtt: u64,
 ) -> Vec<String> {
-    if args.ssh.is_empty() {
+    if args.ssh.is_empty() && tty {
+        // A tty cannot pass through the delay pipe, so a local tty run has no delay.
         return vec!["sh".to_string(), "-c".to_string(), remote.to_string()];
+    }
+    if args.ssh.is_empty() {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "termaster".to_string());
+        return vec![
+            exe,
+            "delay-pipe".to_string(),
+            "--ms".to_string(),
+            (rtt / 2).to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            remote.to_string(),
+        ];
     }
     let mut command = args.ssh.clone();
     if tty {
@@ -225,51 +243,16 @@ fn run_arm(
     let lead = Duration::from_secs(4) + Duration::from_millis(20 * rtt);
     let start_ns = mono_ns() + lead.as_nanos() as u64;
     let app_seconds = lead.as_secs() + 1 + args.seconds + 1;
-    let dir = args.remote_dir.display();
     let local_log = args.out.join(format!("{tag}-log.json"));
     let stats_path = args.out.join(format!("{tag}-stats.json"));
 
-    let command = match arm {
-        "plain-ssh" => {
-            let remote = format!(
-                "cd {dir} && exec {} --scene {scene} --frame-id --no-predict --plain-loop \
-                 on-change --seconds {app_seconds} --start-ns {start_ns} --log-json {dir}/{tag}-log.json",
-                args.remote_bin
-            );
-            transport(args, &remote, true)
-        }
-        "client" | "client-perfect" => {
-            let model = if arm == "client-perfect" {
-                format!("perfect:{}", remote_trace.display())
-            } else {
-                "predict".to_string()
-            };
-            // A tty makes OpenSSH set TCP_NODELAY. Raw mode keeps the bytes unchanged.
-            let remote = format!(
-                "stty raw -echo && cd {dir} && exec {} serve --workers {}",
-                args.remote_bin, args.workers
-            );
-            let mut command = vec![
-                std::env::current_exe()?.to_string_lossy().into_owned(),
-                "client".to_string(),
-                "--scene".to_string(),
-                scene.to_string(),
-                "--seconds".to_string(),
-                (args.seconds + 1).to_string(),
-                "--start-ns".to_string(),
-                start_ns.to_string(),
-                "--frame-id".to_string(),
-                "--host-model".to_string(),
-                model,
-            ];
-            command.extend(path_pair("--log-json", &local_log)?);
-            command.extend(path_pair("--stats-json", &stats_path)?);
-            command.push("--".to_string());
-            command.extend(transport(args, &remote, !args.ssh.is_empty()));
-            command
-        }
-        _ => return Err(eyre!("unknown arm {arm:?}")),
+    let paths = ArmPaths {
+        tag: &tag,
+        remote_trace: &remote_trace,
+        local_log: &local_log,
+        stats: &stats_path,
     };
+    let command = arm_command(args, arm, scene, rtt, start_ns, app_seconds, &paths)?;
     let run = TermRun {
         program: command[0].clone(),
         args: command[1..].to_vec(),
@@ -311,6 +294,66 @@ fn run_arm(
         result,
         client,
     });
+}
+
+struct ArmPaths<'a> {
+    tag: &'a str,
+    remote_trace: &'a Path,
+    local_log: &'a Path,
+    stats: &'a Path,
+}
+
+/// The command the harness runs in its terminal for one arm.
+fn arm_command(
+    args: &Args,
+    arm: &str,
+    scene: &str,
+    rtt: u64,
+    start_ns: u64,
+    app_seconds: u64,
+    paths: &ArmPaths,
+) -> color_eyre::Result<Vec<String>> {
+    let dir = args.remote_dir.display();
+    let tag = paths.tag;
+    if arm == "plain-ssh" {
+        let remote = format!(
+            "cd {dir} && exec {} --scene {scene} --frame-id --no-predict --plain-loop \
+             on-change --seconds {app_seconds} --start-ns {start_ns} --log-json {dir}/{tag}-log.json",
+            args.remote_bin
+        );
+        return Ok(transport(args, &remote, true, rtt));
+    }
+    if arm != "client" && arm != "client-perfect" {
+        return Err(eyre!("unknown arm {arm:?}"));
+    }
+    let model = if arm == "client-perfect" {
+        format!("perfect:{}", paths.remote_trace.display())
+    } else {
+        "predict".to_string()
+    };
+    // A tty makes OpenSSH set TCP_NODELAY. Raw mode keeps the bytes unchanged.
+    let remote = format!(
+        "if [ -t 0 ]; then stty raw -echo; fi; cd {dir} && exec {} serve --workers {}",
+        args.remote_bin, args.workers
+    );
+    let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
+    for part in [
+        "client",
+        "--scene",
+        scene,
+        "--frame-id",
+        "--host-model",
+        &model,
+    ] {
+        command.push(part.to_string());
+    }
+    command.extend(["--seconds".to_string(), (args.seconds + 1).to_string()]);
+    command.extend(["--start-ns".to_string(), start_ns.to_string()]);
+    command.extend(path_pair("--log-json", paths.local_log)?);
+    command.extend(path_pair("--stats-json", paths.stats)?);
+    command.push("--".to_string());
+    command.extend(transport(args, &remote, !args.ssh.is_empty(), rtt));
+    return Ok(command);
 }
 
 fn path_pair(

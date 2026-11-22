@@ -122,87 +122,42 @@ pub fn read_msg<T: for<'de> Deserialize<'de>>(
     return Ok(Some((msg, buf[4 + header_len..].to_vec(), total + 4)));
 }
 
-/// Encodes `cells` as runs of changed bytes against `base` (or zeros): pairs of
-/// `[skip varint][count varint][count bytes]`.
+/// Deflate level: fast, since the host encodes every speculative frame.
+const DEFLATE_LEVEL: u8 = 1;
+
+/// Encodes `cells` as the deflated XOR against `base` (or zeros). Unchanged cells become
+/// zero bytes, which deflate packs into almost nothing.
 pub fn encode_diff(
     base: Option<&[u8]>,
     cells: &[u8],
     out: &mut Vec<u8>,
 ) {
-    out.clear();
-    let old = |i: usize| base.map_or(0, |b| b.get(i).copied().unwrap_or(0));
-    let mut i = 0;
-    let mut last_end = 0;
-    while i < cells.len() {
-        if cells[i] == old(i) {
-            i += 1;
-            continue;
+    let mixed: Vec<u8> = match base {
+        Some(base) if base.len() == cells.len() => {
+            cells.iter().zip(base).map(|(a, b)| a ^ b).collect()
         }
-        let start = i;
-        // A run ends after four equal bytes, so short gaps stay inside one run.
-        let mut same = 0;
-        while i < cells.len() && same < 4 {
-            same = if cells[i] == old(i) { same + 1 } else { 0 };
-            i += 1;
-        }
-        let end = i - same;
-        push_varint(out, (start - last_end) as u64);
-        push_varint(out, (end - start) as u64);
-        out.extend_from_slice(&cells[start..end]);
-        last_end = end;
-    }
+        _ => cells.to_vec(),
+    };
+    *out = miniz_oxide::deflate::compress_to_vec(&mixed, DEFLATE_LEVEL);
 }
 
-/// Applies a diff from `encode_diff` to a copy of `base` (or zeros) of `len` bytes.
+/// Reverses `encode_diff`. Fails on a wrong size or a stream that inflates past `len`.
 pub fn decode_diff(
     base: Option<&[u8]>,
     len: usize,
     diff: &[u8],
 ) -> Option<Vec<u8>> {
-    let mut cells = match base {
-        Some(base) if base.len() == len => base.to_vec(),
-        Some(_) => return None,
-        None => vec![0u8; len],
-    };
-    let mut pos = 0usize;
-    let mut at = 0usize;
-    while pos < diff.len() {
-        let skip = read_varint(diff, &mut pos)? as usize;
-        let count = read_varint(diff, &mut pos)? as usize;
-        at = at.checked_add(skip)?;
-        let run = diff.get(pos..pos.checked_add(count)?)?;
-        cells.get_mut(at..at + count)?.copy_from_slice(run);
-        pos += count;
-        at += count;
+    let mut cells = miniz_oxide::inflate::decompress_to_vec_with_limit(diff, len).ok()?;
+    if cells.len() != len {
+        return None;
+    }
+    if let Some(base) = base {
+        if base.len() != len {
+            return None;
+        }
+        cells.iter_mut().zip(base).for_each(|(a, b)| *a ^= b);
     }
     return Some(cells);
-}
-
-fn push_varint(
-    out: &mut Vec<u8>,
-    mut value: u64,
-) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn read_varint(
-    data: &[u8],
-    pos: &mut usize,
-) -> Option<u64> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *data.get(*pos)?;
-        *pos += 1;
-        value |= ((byte & 0x7f) as u64) << shift;
-        if byte < 0x80 {
-            return Some(value);
-        }
-    }
-    return None;
 }
 
 /// FNV-1a over frame cells, for the wrong-frame check.
@@ -230,6 +185,7 @@ mod tests {
         let mut diff = Vec::new();
         encode_diff(Some(&base), &next, &mut diff);
         assert!(diff.len() < 60, "diff is {} bytes", diff.len());
+        assert!(decode_diff(Some(&base), next.len() + 1, &diff).is_none());
         assert_eq!(decode_diff(Some(&base), next.len(), &diff).unwrap(), next);
         encode_diff(None, &next, &mut diff);
         assert_eq!(decode_diff(None, next.len(), &diff).unwrap(), next);
@@ -240,6 +196,10 @@ mod tests {
         assert!(decode_diff(None, 4, &[0, 9, 1, 2]).is_none());
         assert!(decode_diff(Some(&[0; 3]), 4, &[]).is_none());
         assert!(decode_diff(None, 4, &[0xff; 12]).is_none());
+        // A stream that inflates past the frame size is rejected, not truncated.
+        let mut big = Vec::new();
+        encode_diff(None, &[7u8; 64], &mut big);
+        assert!(decode_diff(None, 8, &big).is_none());
     }
 
     #[test]

@@ -24,8 +24,10 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(32);
-/// More than the host keeps, so any base the host diffs against is still here.
-const STORE_FRAMES: usize = 128;
+/// Frames the client keeps. Past ticks are pruned every tick, so this bounds a burst.
+const STORE_FRAMES: usize = 8192;
+/// Ticks of past frames kept, for a late base or a paused state.
+const KEEP_PAST_TICKS: u64 = 8;
 const HISTORY_WINDOWS: usize = 1024;
 const DISPLAYED_STATES: usize = 1024;
 const EVENT_QUEUE: usize = 1024;
@@ -70,17 +72,7 @@ struct Options {
 pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
     let options = parse(args)?;
     let loaded = workload(&options.scene, "assets/magnolia.obj")?;
-    let mut child = Command::new(&options.command[0])
-        .args(&options.command[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .wrap_err("start the transport command")?;
-    let mut to_host = BufWriter::new(child.stdin.take().ok_or_else(|| eyre!("no stdin"))?);
-    let mut from_host = BufReader::new(child.stdout.take().ok_or_else(|| eyre!("no stdout"))?);
-    // Send nothing before the marker: over a tty the host may still echo input.
-    skip_to_marker(&mut from_host).wrap_err("wait for the host")?;
-    let rtt = measure_rtt(&mut to_host, &mut from_host)?;
+    let (mut child, mut to_host, mut from_host, rtt) = connect(&options.command)?;
 
     crossterm::terminal::enable_raw_mode()?;
     crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
@@ -122,14 +114,19 @@ pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
         session.stats.rtt_ms = rtt.as_secs_f64() * 1e3;
         let start = clock.to_instant(start_ns);
         let end = start + Duration::from_secs(options.seconds);
-        let outcome = session.run(&events, &mut to_host, start, end, &mut sent);
+        let outcome = session.run(&events, &mut to_host, start, end, &mut sent, received_ref);
         stop_ref.store(true, Ordering::Relaxed);
+        // Nobody reads events from here on. Dropping the queue lets a reader blocked on a
+        // full queue fail its send and end, so the scope can join it.
+        drop(events);
         let _ = write_msg(&mut to_host, &ClientMsg::Bye, &[]);
         drop(to_host);
         // The host exits after Bye, which ends the reader thread.
         finish_child(child_ref);
-        session.stats.bytes_sent = sent;
-        session.stats.bytes_received = received_ref.load(Ordering::Relaxed);
+        // Count only the run window: frames sent before tick 0 are not part of the rate.
+        let (sent_at_start, received_at_start) = session.bytes_at_start.unwrap_or((sent, 0));
+        session.stats.bytes_sent = sent - sent_at_start;
+        session.stats.bytes_received = received_ref.load(Ordering::Relaxed) - received_at_start;
         outcome.map(|()| (session.log, session.stats))
     });
     crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
@@ -142,6 +139,25 @@ pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
         std::fs::write(path, serde_json::to_string(&stats)?)?;
     }
     return Ok(());
+}
+
+type HostWriter = BufWriter<ChildStdin>;
+type HostReader = BufReader<std::process::ChildStdout>;
+
+/// Starts the transport, waits for the host's marker, and measures the round trip.
+fn connect(command: &[String]) -> color_eyre::Result<(Child, HostWriter, HostReader, Duration)> {
+    let mut child = Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .wrap_err("start the transport command")?;
+    let mut to_host = BufWriter::new(child.stdin.take().ok_or_else(|| eyre!("no stdin"))?);
+    let mut from_host = BufReader::new(child.stdout.take().ok_or_else(|| eyre!("no stdout"))?);
+    // Send nothing before the marker: over a tty the host may still echo input.
+    skip_to_marker(&mut from_host).wrap_err("wait for the host")?;
+    let rtt = measure_rtt(&mut to_host, &mut from_host)?;
+    return Ok((child, to_host, from_host, rtt));
 }
 
 fn finish_child(child: &mut Child) {
@@ -273,6 +289,8 @@ struct Session<'t> {
     log: RunLog,
     stats: ClientStats,
     frame_id: bool,
+    /// Bytes sent and received when tick 0 started.
+    bytes_at_start: Option<(u64, u64)>,
 }
 
 impl<'t> Session<'t> {
@@ -294,13 +312,14 @@ impl<'t> Session<'t> {
             shown_frame: None,
             recent_shown: VecDeque::with_capacity(PINNED_SHOWN),
             waiting: Some(Cause::Tick),
-            store: FrameStore::new(STORE_FRAMES),
+            store: FrameStore::new(STORE_FRAMES, width as usize * height as usize * 2),
             history: VecDeque::from([(0, initial)]),
             displayed: HashMap::with_capacity(DISPLAYED_STATES),
             displayed_order: VecDeque::with_capacity(DISPLAYED_STATES),
             log: RunLog::with_capacity(1 << 16),
             stats: ClientStats::default(),
             frame_id,
+            bytes_at_start: None,
         };
     }
 
@@ -311,12 +330,16 @@ impl<'t> Session<'t> {
         start: Instant,
         end: Instant,
         sent: &mut u64,
+        received: &AtomicU64,
     ) -> color_eyre::Result<()> {
         let mut next_tick = start + TICK;
         loop {
             let now = Instant::now();
             if now >= end {
                 return Ok(());
+            }
+            if now >= start && self.bytes_at_start.is_none() {
+                self.bytes_at_start = Some((*sent, received.load(Ordering::Relaxed)));
             }
             if now >= next_tick {
                 self.on_tick(to_host, sent)?;
@@ -380,6 +403,9 @@ impl<'t> Session<'t> {
             self.history.pop_front();
         }
         self.history.push_back((self.window, next));
+        let pinned: Vec<u32> = self.recent_shown.iter().copied().collect();
+        let min_tick = next.anim_tick.saturating_sub(KEEP_PAST_TICKS);
+        self.store.prune_before(min_tick, &pinned);
         if next == self.state {
             return Ok(());
         }
@@ -412,8 +438,8 @@ impl<'t> Session<'t> {
             HostMsg::Frame { id, state, base } => {
                 let len = self.width as usize * self.height as usize * 2;
                 let base_cells = match base {
-                    Some(base) => match self.store.get(base) {
-                        Some((_, cells)) => Some(cells),
+                    Some(base) => match self.store.cells(base) {
+                        Some(cells) => Some(cells),
                         None => {
                             self.stats.undecodable += 1;
                             return Ok(());
@@ -421,13 +447,15 @@ impl<'t> Session<'t> {
                     },
                     None => None,
                 };
-                let Some(cells) = decode_diff(base_cells, len, blob) else {
+                // Decoded on arrival, so a bad frame is dropped here and never drawn.
+                let Some(cells) = decode_diff(base_cells.as_deref(), len, blob) else {
                     self.stats.undecodable += 1;
                     return Ok(());
                 };
                 self.stats.frames_received += 1;
                 let pinned: Vec<u32> = self.recent_shown.iter().copied().collect();
-                self.store.insert(id, state, cells, &pinned);
+                let packed = base.is_none().then(|| blob.to_vec());
+                self.store.insert_cells(id, state, &cells, packed, &pinned);
                 if let Some(cause) = self.waiting
                     && state == self.state
                 {
@@ -469,11 +497,11 @@ impl<'t> Session<'t> {
         source: FrameSource,
         cause: Cause,
     ) -> color_eyre::Result<()> {
-        let Some((_, cells)) = self.store.get(id) else {
+        let Some(cells) = self.store.cells(id) else {
             return Err(eyre!("frame {id} left the store before drawing"));
         };
-        let hash = frame_hash(cells);
-        let frame = FrameBuffer::from_cells(self.width, self.height, cells)
+        let hash = frame_hash(&cells);
+        let frame = FrameBuffer::from_cells(self.width, self.height, &cells)
             .ok_or_else(|| eyre!("frame {id} has the wrong size"))?;
         let ready_at = Instant::now();
         let version = self.version;

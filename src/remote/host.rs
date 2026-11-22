@@ -1,30 +1,37 @@
 //! `termaster serve`: the remote half. It follows the client's inputs window by window,
-//! renders the likely next states one round trip ahead, and streams them as cell diffs.
+//! searches an outcome graph of the likely next states one round trip ahead, and streams
+//! their frames. The frames the client needs after a miss have strict priority.
 
 use crate::geometry::FrameBuffer;
+use crate::remote::coverage::lead_windows;
 use crate::remote::proto::{
     ClientMsg, HostMsg, SYNC_MARKER, encode_diff, frame_hash, read_msg, write_msg,
 };
 use crate::remote::store::FrameStore;
-use crate::sim::plan::{Branch, MAX_BRANCHES, MAX_WINDOWS, Phase, PlanLimits, Planner};
+use crate::remote::timeline::HostTimeline;
+use crate::remote::tree::{Candidate, MAX_CANDIDATES, OutcomeTree, TreeLimits};
 use crate::sim::pool::{ENGINE_CHANNEL_CAPACITY, EngineMsg, Job, RenderDone, WorkerPool};
-use crate::sim::predictor::{InputContext, OutcomeModel, Predictor};
-use crate::sim::render::{RenderOutcome, SceneStatic};
-use crate::sim::state::{Action, FrameKey, WorldState};
+use crate::sim::predictor::OutcomeModel;
+use crate::sim::render::{RenderOutcome, Renderer, SceneStatic};
+use crate::sim::state::{FrameKey, WorldState};
 use crate::sim::trace::{Oracle, load_trace};
 use crate::sim::workload::workload;
 use color_eyre::eyre::eyre;
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(32);
-const OUTGOING_QUEUE: usize = 256;
-const MAX_OPEN_INPUTS: usize = 4096;
-const STORE_FRAMES: usize = 96;
+const OUTGOING_QUEUE: usize = 1024;
+const STORE_FRAMES: usize = 8192;
+const VERIFY_QUEUE: usize = 4;
+/// Speculative frames the host may send per second, in KiB, unless `--link-kbps` says else.
+const DEFAULT_LINK_KIB_PER_S: u64 = 6144;
+/// Frames of the no-key continuation that a new real root puts on the critical lane.
+const CRITICAL_FRAMES: u16 = 3;
 
 enum HostEvent {
     Client(ClientMsg),
@@ -37,24 +44,23 @@ struct Outgoing {
     blob: Vec<u8>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
-    Speculative,
-    Truth { window: u64 },
-}
-
 struct Inflight {
     key: FrameKey,
     cancel: Arc<AtomicBool>,
     job_id: u64,
-    purpose: Purpose,
+    critical: bool,
+    window: u16,
 }
 
 /// Runs the host on stdin and stdout until the client says goodbye or disconnects.
 pub fn serve_main(args: &[String]) -> color_eyre::Result<()> {
-    let workers = arg(args, "--workers")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(6usize);
+    let number = |flag: &str, default: u64| {
+        arg(args, flag)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let workers = number("--workers", 6) as usize;
+    let link_kib = number("--link-kbps", DEFAULT_LINK_KIB_PER_S).max(16);
     let (events_tx, events) = sync_channel::<HostEvent>(ENGINE_CHANNEL_CAPACITY);
     let reader_tx = events_tx.clone();
     std::thread::spawn(move || read_client(&reader_tx));
@@ -62,8 +68,11 @@ pub fn serve_main(args: &[String]) -> color_eyre::Result<()> {
     let writer = std::thread::spawn(move || write_host(out_rx));
 
     let hello = wait_for_hello(&events, &out_tx)?;
-    let mut host = Host::start(hello, workers, events_tx, out_tx)?;
+    let mut host = Host::start(hello, workers, link_kib, events_tx, out_tx)?;
     host.run(&events)?;
+    // Drop the event queue first: a worker blocked on a full result queue then fails its
+    // send and ends, so dropping the pool can join it.
+    drop(events);
     drop(host);
     let _ = writer.join();
     return Ok(());
@@ -157,160 +166,6 @@ fn wait_for_hello(
     return Err(eyre!("client did not say hello"));
 }
 
-enum HostModel {
-    Predictor,
-    Oracle(Oracle),
-}
-
-struct Host {
-    pool: WorkerPool,
-    model: HostModel,
-    predictor: Predictor,
-    context: InputContext,
-    planner: Planner,
-    branches: Vec<Branch>,
-    confirmed: WorldState,
-    closed: u64,
-    open_inputs: BTreeMap<u64, Vec<Action>>,
-    inflight: Vec<Inflight>,
-    free: Vec<FrameBuffer>,
-    store: FrameStore,
-    client_shown: Option<u32>,
-    next_job: u64,
-    next_frame: u32,
-    width: u16,
-    height: u16,
-    lead_windows: u8,
-    out: SyncSender<Outgoing>,
-    cells: Vec<u8>,
-    diff: Vec<u8>,
-}
-
-impl Host {
-    fn start(
-        hello: Hello,
-        workers: usize,
-        events: SyncSender<HostEvent>,
-        out: SyncSender<Outgoing>,
-    ) -> color_eyre::Result<Host> {
-        let loaded = workload(&hello.scene, "assets/magnolia.obj")?;
-        let scene = SceneStatic::from_scene_file(&loaded.scene)?;
-        let (results_tx, results) = sync_channel::<EngineMsg>(ENGINE_CHANNEL_CAPACITY);
-        std::thread::spawn(move || forward_results(&results, &events));
-        let pool = WorkerPool::new(scene, workers, results_tx);
-        let model = match hello.model.strip_prefix("perfect:") {
-            Some(path) => HostModel::Oracle(Oracle::from_trace(&load_trace(path.as_ref())?, TICK)),
-            None => HostModel::Predictor,
-        };
-        // Frames must cover the round trip plus a render: the client is that far ahead of
-        // the inputs the host knows when the frame arrives.
-        let ahead = (hello.rtt + TICK).as_secs_f64() / TICK.as_secs_f64();
-        let lead_windows = (ahead.ceil() as u8).min(MAX_WINDOWS - 3);
-        let buffers = 2 * pool.workers() + 2;
-        return Ok(Host {
-            pool,
-            model,
-            predictor: Predictor::new(),
-            context: InputContext::default(),
-            planner: Planner::new(),
-            branches: Vec::with_capacity(MAX_BRANCHES),
-            confirmed: loaded.initial,
-            closed: 0,
-            open_inputs: BTreeMap::new(),
-            inflight: Vec::with_capacity(buffers),
-            free: (0..buffers).map(|_| FrameBuffer::new()).collect(),
-            store: FrameStore::new(STORE_FRAMES),
-            client_shown: None,
-            next_job: 0,
-            next_frame: 1,
-            width: hello.width,
-            height: hello.height,
-            lead_windows,
-            out,
-            cells: Vec::new(),
-            diff: Vec::new(),
-        });
-    }
-
-    fn run(
-        &mut self,
-        events: &Receiver<HostEvent>,
-    ) -> color_eyre::Result<()> {
-        self.replan();
-        while let Ok(event) = events.recv() {
-            match event {
-                HostEvent::Client(ClientMsg::Ping { t_ns }) => {
-                    self.send(HostMsg::Pong { t_ns }, Vec::new(), false);
-                }
-                HostEvent::Client(ClientMsg::Input { window, action }) => {
-                    self.on_input(window, action);
-                }
-                HostEvent::Client(ClientMsg::Close { window, shown }) => {
-                    self.client_shown = shown;
-                    self.on_close(window);
-                }
-                HostEvent::Client(ClientMsg::Bye) | HostEvent::Closed => break,
-                HostEvent::Client(ClientMsg::Hello { .. }) => {}
-                HostEvent::Rendered(done) => self.on_rendered(*done),
-            }
-        }
-        for job in &self.inflight {
-            job.cancel.store(true, Ordering::Relaxed);
-        }
-        return Ok(());
-    }
-
-    fn on_input(
-        &mut self,
-        window: u64,
-        action: Action,
-    ) {
-        if window < self.closed
-            || self.open_inputs.values().map(Vec::len).sum::<usize>() >= MAX_OPEN_INPUTS
-        {
-            return;
-        }
-        self.open_inputs.entry(window).or_default().push(action);
-        if window == self.closed {
-            self.replan();
-        }
-    }
-
-    fn on_close(
-        &mut self,
-        window: u64,
-    ) {
-        while self.closed <= window {
-            let inputs = self.open_inputs.remove(&self.closed).unwrap_or_default();
-            for &action in &inputs {
-                self.confirmed = self.confirmed.apply(action);
-            }
-            let first = inputs.first().copied();
-            self.predictor.learn(&self.context, first);
-            self.context.observe(first);
-            self.confirmed = self.confirmed.tick();
-            self.closed += 1;
-        }
-        let key = self.key(self.confirmed);
-        let purpose = Purpose::Truth {
-            window: self.closed,
-        };
-        self.submit(key, purpose);
-        self.replan();
-    }
-
-    fn key(
-        &self,
-        state: WorldState,
-    ) -> FrameKey {
-        return FrameKey {
-            state,
-            width: self.width,
-            height: self.height,
-        };
-    }
-}
-
 fn forward_results(
     results: &Receiver<EngineMsg>,
     events: &SyncSender<HostEvent>,
@@ -324,60 +179,344 @@ fn forward_results(
     }
 }
 
-impl Host {
-    /// Plans from the confirmed state plus the inputs of the open window, and keeps only the
-    /// branches the client can still reach when their frames arrive.
-    fn replan(&mut self) {
-        let open = self.open_inputs.get(&self.closed);
-        let mut root = self.confirmed;
-        for &action in open.into_iter().flatten() {
-            root = root.apply(action);
+/// Renders confirmed states on its own thread for the client's wrong-frame check, off the
+/// critical path. When it falls behind, checks are skipped.
+fn verify_loop(
+    scene: Arc<SceneStatic>,
+    jobs: Receiver<(u64, FrameKey)>,
+    out: SyncSender<Outgoing>,
+) {
+    let mut renderer = Renderer::new(scene);
+    let mut frame = FrameBuffer::new();
+    let mut cells = Vec::new();
+    let never = AtomicBool::new(false);
+    for (window, key) in jobs {
+        renderer.render(&key, &mut frame, &never);
+        frame.write_cells(&mut cells);
+        let msg = HostMsg::Truth {
+            window,
+            state: key.state,
+            frame_hash: frame_hash(&cells),
+        };
+        let item = Outgoing {
+            msg,
+            blob: Vec::new(),
+        };
+        if out.send(item).is_err() {
+            return;
         }
-        let phase = match open.and_then(|inputs| inputs.first()) {
-            Some(&action) => Phase::Seen(action),
-            None => Phase::Open,
+    }
+}
+
+/// Bytes per second as a token bucket. It holds at most two ticks of bytes, so a burst of
+/// messages cannot open a larger budget, as a per-message reset did.
+struct LinkBudget {
+    bytes_per_second: u64,
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl LinkBudget {
+    fn new(bytes_per_second: u64) -> Self {
+        return Self {
+            bytes_per_second,
+            tokens: 0.0,
+            refilled: Instant::now(),
         };
-        let limits = PlanLimits {
-            windows: (self.lead_windows + 3).min(MAX_WINDOWS),
-            beam: 16,
-            min_prob: 0.002,
+    }
+
+    fn cap(&self) -> f64 {
+        return self.bytes_per_second as f64 * 2.0 * TICK.as_secs_f64();
+    }
+
+    fn available(
+        &mut self,
+        now: Instant,
+    ) -> usize {
+        let elapsed = now.saturating_duration_since(self.refilled).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.bytes_per_second as f64).min(self.cap());
+        self.refilled = now;
+        return self.tokens.max(0.0) as usize;
+    }
+
+    fn spend(
+        &mut self,
+        bytes: usize,
+    ) {
+        self.tokens -= bytes as f64;
+    }
+}
+
+enum HostModel {
+    Predictor,
+    Oracle(Oracle),
+}
+
+struct Host {
+    pool: WorkerPool,
+    model: HostModel,
+    timeline: HostTimeline,
+    tree: OutcomeTree,
+    candidates: Vec<Candidate>,
+    next_candidate: usize,
+    inflight: Vec<Inflight>,
+    free: Vec<FrameBuffer>,
+    sent: FrameStore,
+    next_job: u64,
+    next_frame: u32,
+    width: u16,
+    height: u16,
+    rtt: Duration,
+    render_estimate: Duration,
+    frame_bytes_estimate: usize,
+    /// Token bucket for speculative frame bytes, refilled by wall-clock time.
+    link: LinkBudget,
+    out: SyncSender<Outgoing>,
+    verify: SyncSender<(u64, FrameKey)>,
+    cells: Vec<u8>,
+    blob: Vec<u8>,
+}
+
+impl Host {
+    fn start(
+        hello: Hello,
+        workers: usize,
+        link_kib: u64,
+        events: SyncSender<HostEvent>,
+        out: SyncSender<Outgoing>,
+    ) -> color_eyre::Result<Host> {
+        let loaded = workload(&hello.scene, "assets/magnolia.obj")?;
+        let scene = SceneStatic::from_scene_file(&loaded.scene)?;
+        let (results_tx, results) = sync_channel::<EngineMsg>(ENGINE_CHANNEL_CAPACITY);
+        std::thread::spawn(move || forward_results(&results, &events));
+        let (verify, verify_jobs) = sync_channel(VERIFY_QUEUE);
+        let verify_out = out.clone();
+        let verify_scene = scene.clone();
+        std::thread::spawn(move || verify_loop(verify_scene, verify_jobs, verify_out));
+        let pool = WorkerPool::new(scene, workers, results_tx);
+        let model = match hello.model.strip_prefix("perfect:") {
+            Some(path) => HostModel::Oracle(Oracle::from_trace(&load_trace(path.as_ref())?, TICK)),
+            None => HostModel::Predictor,
         };
+        // Two speculative jobs per worker, plus room for critical jobs at any time.
+        let buffers = 4 * pool.workers() + 4;
+        let cell_len = hello.width as usize * hello.height as usize * 2;
+        let link = LinkBudget::new(link_kib * 1024);
+        return Ok(Host {
+            pool,
+            model,
+            timeline: HostTimeline::new(loaded.initial),
+            tree: OutcomeTree::new(),
+            candidates: Vec::with_capacity(MAX_CANDIDATES),
+            next_candidate: 0,
+            inflight: Vec::with_capacity(buffers),
+            free: (0..buffers).map(|_| FrameBuffer::new()).collect(),
+            sent: FrameStore::new(STORE_FRAMES, cell_len),
+            next_job: 0,
+            next_frame: 1,
+            width: hello.width,
+            height: hello.height,
+            rtt: hello.rtt,
+            render_estimate: Duration::from_millis(1),
+            frame_bytes_estimate: 2048,
+            link,
+            out,
+            verify,
+            cells: Vec::new(),
+            blob: Vec::new(),
+        });
+    }
+
+    fn run(
+        &mut self,
+        events: &Receiver<HostEvent>,
+    ) -> color_eyre::Result<()> {
+        self.on_root_change();
+        while let Ok(event) = events.recv() {
+            match event {
+                HostEvent::Client(ClientMsg::Ping { t_ns }) => {
+                    self.send(HostMsg::Pong { t_ns }, Vec::new(), false);
+                }
+                HostEvent::Client(ClientMsg::Input { window, action }) => {
+                    if self.timeline.on_input(window, action) {
+                        self.on_root_change();
+                    }
+                }
+                HostEvent::Client(ClientMsg::Close { window, .. }) => self.on_close(window),
+                HostEvent::Client(ClientMsg::Bye) | HostEvent::Closed => break,
+                HostEvent::Client(ClientMsg::Hello { .. }) => {}
+                HostEvent::Rendered(done) => self.on_rendered(*done),
+            }
+        }
+        for job in &self.inflight {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
+    fn on_close(
+        &mut self,
+        window: u64,
+    ) {
+        self.timeline.on_close(window);
+        let confirmed = self.timeline.confirmed();
+        let key = self.key(confirmed);
+        // Skipped when the checker is behind: a check must never delay a frame.
+        let _ = self.verify.try_send((self.timeline.closed(), key));
+        self.sent
+            .prune_before(confirmed.anim_tick.saturating_sub(4), &[]);
+        self.on_root_change();
+    }
+
+    fn key(
+        &self,
+        state: WorldState,
+    ) -> FrameKey {
+        return FrameKey {
+            state,
+            width: self.width,
+            height: self.height,
+        };
+    }
+
+    /// Windows between what the host knows and where the client is when a frame arrives.
+    fn lead(&self) -> u16 {
+        return lead_windows(self.rtt, self.render_estimate, TICK);
+    }
+
+    /// One frame costs a large share of the tick: search less deep.
+    fn heavy(&self) -> bool {
+        return self.render_estimate * 4 > TICK;
+    }
+}
+
+impl Host {
+    /// A new real root: replan, put the next no-key frames on the critical lane, and cancel
+    /// speculative work that left the plan.
+    fn on_root_change(&mut self) {
+        let lead = self.lead();
+        let earliest = lead.saturating_sub(1);
+        let limits = TreeLimits {
+            depth_windows: lead + if self.heavy() { 1 } else { 3 },
+            min_window: earliest,
+            max_visit: 8192,
+            max_candidates: MAX_CANDIDATES,
+            min_prob: 1e-6,
+            key_floor: 0.05,
+            second_key: 0.05,
+        };
+        let (root, phase) = self.timeline.root();
         let model: &dyn OutcomeModel = match &self.model {
-            HostModel::Predictor => &self.predictor,
+            HostModel::Predictor => &self.timeline.predictor,
             HostModel::Oracle(oracle) => oracle,
         };
-        let earliest = self.lead_windows.saturating_sub(1);
-        let planned = self
-            .planner
-            .plan(root, phase, self.context, self.closed, model, limits);
-        self.branches.clear();
-        self.branches
-            .extend(planned.iter().filter(|b| b.window >= earliest).copied());
+        let sent = &self.sent;
+        let planned = self.tree.plan(
+            root,
+            phase,
+            self.timeline.context,
+            self.timeline.closed(),
+            model,
+            limits,
+            |state| sent.contains_state(state),
+        );
+        self.candidates.clear();
+        self.candidates
+            .extend(planned.iter().filter(|c| c.window >= earliest).copied());
+        self.next_candidate = 0;
+        let wanted: HashSet<WorldState> = self.candidates.iter().map(|c| c.state).collect();
         for job in &self.inflight {
-            let keep = job.purpose != Purpose::Speculative
-                || self.branches.iter().any(|b| b.state == job.key.state);
-            if !keep {
+            if !job.critical && !wanted.contains(&job.key.state) {
                 job.cancel.store(true, Ordering::Relaxed);
             }
         }
+        self.submit_critical(root, earliest);
         self.dispatch();
     }
 
-    fn dispatch(&mut self) {
-        for index in 0..self.branches.len() {
-            if self.free.is_empty() {
-                return;
-            }
-            let state = self.branches[index].state;
-            let busy = self
-                .inflight
-                .iter()
-                .any(|job| job.key.state == state && !job.cancel.load(Ordering::Relaxed));
-            if busy || self.store.contains_state(&state) {
+    /// The frames the client needs first: the most likely state of each of the first
+    /// windows where a frame can still arrive in time (the no-key continuation when idle,
+    /// the next repeat during a held key). They go to the critical lane.
+    fn submit_critical(
+        &mut self,
+        root: WorldState,
+        earliest: u16,
+    ) {
+        let mut state = root;
+        for window in 1..earliest + CRITICAL_FRAMES {
+            state = state.tick();
+            if window < earliest {
                 continue;
             }
-            let key = self.key(state);
-            if !self.submit(key, Purpose::Speculative) {
+            // Candidates are in probability order, so the first one of a window is the top.
+            let top = self
+                .candidates
+                .iter()
+                .find(|c| c.window == window)
+                .map_or(state, |c| c.state);
+            if self.known(&top) {
+                continue;
+            }
+            self.preempt_one();
+            let key = self.key(top);
+            self.submit(key, true, window);
+        }
+    }
+
+    fn known(
+        &self,
+        state: &WorldState,
+    ) -> bool {
+        return self.sent.contains_state(state)
+            || self
+                .inflight
+                .iter()
+                .any(|job| job.key.state == *state && !job.cancel.load(Ordering::Relaxed));
+    }
+
+    /// Frees a worker for a critical job: cancels the live speculative job with the latest
+    /// deadline when every worker is busy. A worker sees the flag within 4096 triangles.
+    fn preempt_one(&mut self) {
+        let live: Vec<usize> = (0..self.inflight.len())
+            .filter(|&i| {
+                !self.inflight[i].critical && !self.inflight[i].cancel.load(Ordering::Relaxed)
+            })
+            .collect();
+        if live.len() < self.pool.workers() {
+            return;
+        }
+        if let Some(&latest) = live.iter().max_by_key(|&&i| self.inflight[i].window) {
+            self.inflight[latest].cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Fills free lanes with the most likely unknown states, within the CPU and link budget,
+    /// and submits each batch in deadline order.
+    fn dispatch(&mut self) {
+        let live = self
+            .inflight
+            .iter()
+            .filter(|j| !j.critical && !j.cancel.load(Ordering::Relaxed))
+            .count();
+        let mut slots = (2 * self.pool.workers()).saturating_sub(live);
+        let projected = live * self.frame_bytes_estimate;
+        let link_room = self
+            .link
+            .available(Instant::now())
+            .saturating_sub(projected);
+        slots = slots.min(link_room / self.frame_bytes_estimate.max(1));
+        let mut batch: Vec<Candidate> = Vec::with_capacity(slots);
+        while batch.len() < slots && self.next_candidate < self.candidates.len() {
+            let candidate = self.candidates[self.next_candidate];
+            self.next_candidate += 1;
+            if !self.known(&candidate.state) {
+                batch.push(candidate);
+            }
+        }
+        batch.sort_by_key(|c| c.window);
+        for candidate in batch {
+            let key = self.key(candidate.state);
+            if !self.submit(key, false, candidate.window) {
                 return;
             }
         }
@@ -386,11 +525,10 @@ impl Host {
     fn submit(
         &mut self,
         key: FrameKey,
-        purpose: Purpose,
+        critical: bool,
+        window: u16,
     ) -> bool {
-        let Some(frame) = self.free.pop() else {
-            return false;
-        };
+        let frame = self.free.pop().unwrap_or_else(FrameBuffer::new);
         self.next_job += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
@@ -399,7 +537,12 @@ impl Host {
             cancel: cancel.clone(),
             job_id: self.next_job,
         };
-        if let Err(frame) = self.pool.try_submit(job) {
+        let queued = if critical {
+            self.pool.try_submit_critical(job)
+        } else {
+            self.pool.try_submit(job)
+        };
+        if let Err(frame) = queued {
             self.free.push(frame);
             return false;
         }
@@ -407,7 +550,8 @@ impl Host {
             key,
             cancel,
             job_id: self.next_job,
-            purpose,
+            critical,
+            window,
         });
         return true;
     }
@@ -420,43 +564,39 @@ impl Host {
             self.free.push(done.frame);
             return;
         };
-        let job = self.inflight.swap_remove(index);
+        self.inflight.swap_remove(index);
         if done.outcome == RenderOutcome::Done {
+            self.render_estimate = (self.render_estimate * 7 + done.render_time) / 8;
             done.frame.write_cells(&mut self.cells);
-            match job.purpose {
-                Purpose::Truth { window } => {
-                    let msg = HostMsg::Truth {
-                        window,
-                        state: done.key.state,
-                        frame_hash: frame_hash(&self.cells),
-                    };
-                    self.send(msg, Vec::new(), false);
-                }
-                Purpose::Speculative => self.send_frame(done.key.state),
-            }
+            self.send_frame(done.key.state);
         }
         self.free.push(done.frame);
         self.dispatch();
     }
 
-    /// Sends `self.cells` for `state` as a diff against the frame on the client's screen.
+    /// Sends a self-contained frame: deflated cells, no base. A diff against the parent
+    /// frame was no smaller after deflate, and a lost base cannot break it.
     fn send_frame(
         &mut self,
         state: WorldState,
     ) {
-        let base = self.client_shown.filter(|id| self.store.get(*id).is_some());
-        encode_diff(
-            base.and_then(|id| self.store.get(id))
-                .map(|(_, cells)| cells),
-            &self.cells,
-            &mut self.diff,
-        );
+        if self.sent.contains_state(&state) {
+            return;
+        }
+        encode_diff(None, &self.cells, &mut self.blob);
         let id = self.next_frame;
-        let msg = HostMsg::Frame { id, state, base };
-        if self.send(msg, self.diff.clone(), true) {
+        let msg = HostMsg::Frame {
+            id,
+            state,
+            base: None,
+        };
+        let bytes = self.blob.len();
+        if self.send(msg, self.blob.clone(), true) {
             self.next_frame = self.next_frame.wrapping_add(1).max(1);
-            let pinned: Vec<u32> = base.into_iter().collect();
-            self.store.insert(id, state, self.cells.clone(), &pinned);
+            self.link.spend(bytes);
+            self.frame_bytes_estimate = (self.frame_bytes_estimate * 7 + bytes) / 8;
+            let packed = Some(self.blob.clone());
+            self.sent.insert_cells(id, state, &self.cells, packed, &[]);
         }
     }
 
@@ -475,5 +615,24 @@ impl Host {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         };
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn budget_refills_by_time_and_caps_at_two_ticks() {
+        let mut link = LinkBudget::new(1000 * 1024);
+        let start = link.refilled;
+        assert_eq!(link.available(start), 0);
+        let later = start + Duration::from_secs(10);
+        let cap = link.available(later);
+        assert_eq!(cap, (1000.0 * 1024.0 * 0.064) as usize);
+        link.spend(cap);
+        assert_eq!(link.available(later), 0);
+        let tick_later = later + TICK;
+        assert!(link.available(tick_later) <= cap / 2 + 1);
     }
 }

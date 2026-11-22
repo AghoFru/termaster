@@ -3,6 +3,10 @@
 
 pub mod bench;
 pub mod client;
+pub mod coverage;
+pub mod delay;
 pub mod host;
 pub mod proto;
 pub mod store;
+pub mod timeline;
+pub mod tree;
