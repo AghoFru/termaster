@@ -4,6 +4,7 @@
 
 use crate::geometry::FrameBuffer;
 use crate::remote::coverage::lead_windows;
+use crate::remote::flow::{FlowControl, LinkLog, OutQueue};
 use crate::remote::proto::{
     ClientMsg, HostMsg, SYNC_MARKER, encode_diff, frame_hash, read_msg, write_msg,
 };
@@ -21,11 +22,14 @@ use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(32);
-const OUTGOING_QUEUE: usize = 1024;
+/// Speculative frames waiting for the writer. Small, so frames do not age on the host.
+const OUTGOING_QUEUE: usize = 64;
+/// A speculative frame older than this in the queue is dropped instead of sent.
+const MAX_QUEUE_AGE: Duration = Duration::from_millis(64);
 const STORE_FRAMES: usize = 8192;
 const VERIFY_QUEUE: usize = 4;
 /// Speculative frames the host may send per second, in KiB, unless `--link-kbps` says else.
@@ -42,6 +46,20 @@ enum HostEvent {
 struct Outgoing {
     msg: HostMsg,
     blob: Vec<u8>,
+    queued_at: Instant,
+    /// The state of a speculative frame, so a stale drop can be undone in `sent`.
+    speculative: Option<WorldState>,
+}
+
+impl Outgoing {
+    fn control(msg: HostMsg) -> Self {
+        return Self {
+            msg,
+            blob: Vec::new(),
+            queued_at: Instant::now(),
+            speculative: None,
+        };
+    }
 }
 
 struct Inflight {
@@ -64,16 +82,20 @@ pub fn serve_main(args: &[String]) -> color_eyre::Result<()> {
     let (events_tx, events) = sync_channel::<HostEvent>(ENGINE_CHANNEL_CAPACITY);
     let reader_tx = events_tx.clone();
     std::thread::spawn(move || read_client(&reader_tx));
-    let (out_tx, out_rx) = sync_channel::<Outgoing>(OUTGOING_QUEUE);
-    let writer = std::thread::spawn(move || write_host(out_rx));
+    let out = Arc::new(OutQueue::<Outgoing>::new(OUTGOING_QUEUE));
+    let link_log = Arc::new(LinkLog::new());
+    let writer_out = out.clone();
+    let writer_log = link_log.clone();
+    let writer = std::thread::spawn(move || write_host(&writer_out, &writer_log));
 
-    let hello = wait_for_hello(&events, &out_tx)?;
-    let mut host = Host::start(hello, workers, link_kib, events_tx, out_tx)?;
+    let hello = wait_for_hello(&events, &out)?;
+    let mut host = Host::start(hello, workers, link_kib, events_tx, out.clone(), link_log)?;
     host.run(&events)?;
     // Drop the event queue first: a worker blocked on a full result queue then fails its
     // send and ends, so dropping the pool can join it.
     drop(events);
     drop(host);
+    out.close();
     let _ = writer.join();
     return Ok(());
 }
@@ -104,7 +126,10 @@ fn read_client(events: &SyncSender<HostEvent>) {
     }
 }
 
-fn write_host(out: Receiver<Outgoing>) {
+fn write_host(
+    out: &OutQueue<Outgoing>,
+    log: &LinkLog,
+) {
     let mut stdout = BufWriter::new(std::io::stdout().lock());
     if stdout
         .write_all(SYNC_MARKER)
@@ -113,15 +138,29 @@ fn write_host(out: Receiver<Outgoing>) {
     {
         return;
     }
-    for item in out {
-        if write_msg(&mut stdout, &item.msg, &item.blob).is_err() {
-            return;
+    while let Some(item) = out.pop() {
+        log.dequeued(item.blob.len());
+        if let Some(state) = item.speculative
+            && item.queued_at.elapsed() > MAX_QUEUE_AGE
+        {
+            // It waited too long: by now the client is likely past this state.
+            log.stale(state);
+            continue;
+        }
+        // The delay runs from the queue, so a queue on the host counts as a queue too.
+        match write_msg(&mut stdout, &item.msg, &item.blob) {
+            Ok(bytes) => log.written(bytes, item.queued_at),
+            Err(_) => {
+                out.close();
+                return;
+            }
         }
     }
     let _ = stdout.flush();
 }
 
 struct Hello {
+    start_ns: u64,
     scene: String,
     width: u16,
     height: u16,
@@ -131,17 +170,16 @@ struct Hello {
 
 fn wait_for_hello(
     events: &Receiver<HostEvent>,
-    out: &SyncSender<Outgoing>,
+    out: &OutQueue<Outgoing>,
 ) -> color_eyre::Result<Hello> {
     // Bounded: a client sends a few pings and then its hello.
     for _ in 0..64 {
         match events.recv_timeout(Duration::from_secs(30)) {
             Ok(HostEvent::Client(ClientMsg::Ping { t_ns })) => {
                 let msg = HostMsg::Pong { t_ns };
-                out.send(Outgoing {
-                    msg,
-                    blob: Vec::new(),
-                })?;
+                if !out.push(Outgoing::control(msg), true) {
+                    return Err(eyre!("the link closed"));
+                }
             }
             Ok(HostEvent::Client(ClientMsg::Hello {
                 scene,
@@ -149,9 +187,10 @@ fn wait_for_hello(
                 height,
                 rtt_us,
                 model,
-                ..
+                start_ns,
             })) => {
                 return Ok(Hello {
+                    start_ns,
                     scene,
                     width,
                     height,
@@ -184,7 +223,7 @@ fn forward_results(
 fn verify_loop(
     scene: Arc<SceneStatic>,
     jobs: Receiver<(u64, FrameKey)>,
-    out: SyncSender<Outgoing>,
+    out: Arc<OutQueue<Outgoing>>,
 ) {
     let mut renderer = Renderer::new(scene);
     let mut frame = FrameBuffer::new();
@@ -198,11 +237,7 @@ fn verify_loop(
             state: key.state,
             frame_hash: frame_hash(&cells),
         };
-        let item = Outgoing {
-            msg,
-            blob: Vec::new(),
-        };
-        if out.send(item).is_err() {
+        if !out.push(Outgoing::control(msg), true) {
             return;
         }
     }
@@ -247,6 +282,33 @@ impl LinkBudget {
     }
 }
 
+/// Host-side diagnostics, written next to the run logs at exit.
+#[derive(Debug, Default, serde::Serialize)]
+struct HostStats {
+    plans: u64,
+    plan_ms_mean: f64,
+    plan_ms_max: f64,
+    /// How late the host handled a window-closed message after the client sent it, minus
+    /// half the round trip. Valid only when client and host share a clock.
+    close_lag_ms_mean: f64,
+    close_lag_ms_max: f64,
+    closes: u64,
+    flow_cap_kib_mean: f64,
+    frames_sent: u64,
+    frames_dropped: u64,
+    /// Speculative frames dropped in the writer because they waited too long.
+    frames_stale: u64,
+    critical_jobs: u64,
+}
+
+fn running_mean(
+    mean: &mut f64,
+    count: u64,
+    value: f64,
+) {
+    *mean += (value - *mean) / count.max(1) as f64;
+}
+
 enum HostModel {
     Predictor,
     Oracle(Oracle),
@@ -271,7 +333,11 @@ struct Host {
     frame_bytes_estimate: usize,
     /// Token bucket for speculative frame bytes, refilled by wall-clock time.
     link: LinkBudget,
-    out: SyncSender<Outgoing>,
+    out: Arc<OutQueue<Outgoing>>,
+    flow: FlowControl,
+    link_log: Arc<LinkLog>,
+    stats: HostStats,
+    start_ns: u64,
     verify: SyncSender<(u64, FrameKey)>,
     cells: Vec<u8>,
     blob: Vec<u8>,
@@ -283,7 +349,8 @@ impl Host {
         workers: usize,
         link_kib: u64,
         events: SyncSender<HostEvent>,
-        out: SyncSender<Outgoing>,
+        out: Arc<OutQueue<Outgoing>>,
+        link_log: Arc<LinkLog>,
     ) -> color_eyre::Result<Host> {
         let loaded = workload(&hello.scene, "assets/magnolia.obj")?;
         let scene = SceneStatic::from_scene_file(&loaded.scene)?;
@@ -302,6 +369,7 @@ impl Host {
         let buffers = 4 * pool.workers() + 4;
         let cell_len = hello.width as usize * hello.height as usize * 2;
         let link = LinkBudget::new(link_kib * 1024);
+        let rtt = hello.rtt;
         return Ok(Host {
             pool,
             model,
@@ -320,6 +388,10 @@ impl Host {
             render_estimate: Duration::from_millis(1),
             frame_bytes_estimate: 2048,
             link,
+            flow: FlowControl::new(link_log.clone(), rtt, TICK, link_kib * 1024),
+            link_log,
+            stats: HostStats::default(),
+            start_ns: hello.start_ns,
             out,
             verify,
             cells: Vec::new(),
@@ -335,14 +407,25 @@ impl Host {
         while let Ok(event) = events.recv() {
             match event {
                 HostEvent::Client(ClientMsg::Ping { t_ns }) => {
-                    self.send(HostMsg::Pong { t_ns }, Vec::new(), false);
+                    self.send(HostMsg::Pong { t_ns }, Vec::new(), true, None);
                 }
                 HostEvent::Client(ClientMsg::Input { window, action }) => {
                     if self.timeline.on_input(window, action) {
                         self.on_root_change();
                     }
                 }
-                HostEvent::Client(ClientMsg::Close { window, .. }) => self.on_close(window),
+                HostEvent::Client(ClientMsg::Close {
+                    window,
+                    received_bytes,
+                    sent_ns,
+                    ..
+                }) => {
+                    if let Some(received) = received_bytes {
+                        self.flow.on_ack(received, Instant::now());
+                    }
+                    self.note_close(sent_ns);
+                    self.on_close(window);
+                }
                 HostEvent::Client(ClientMsg::Bye) | HostEvent::Closed => break,
                 HostEvent::Client(ClientMsg::Hello { .. }) => {}
                 HostEvent::Rendered(done) => self.on_rendered(*done),
@@ -351,13 +434,35 @@ impl Host {
         for job in &self.inflight {
             job.cancel.store(true, Ordering::Relaxed);
         }
+        let path = format!("host-{}.json", self.start_ns);
+        let _ = std::fs::write(path, serde_json::to_string(&self.stats)?);
         return Ok(());
+    }
+
+    fn note_close(
+        &mut self,
+        sent_ns: Option<u64>,
+    ) {
+        let stats = &mut self.stats;
+        stats.closes += 1;
+        let cap_kib = self.flow.cap() / 1024.0;
+        running_mean(&mut stats.flow_cap_kib_mean, stats.closes, cap_kib);
+        if let Some(sent) = sent_ns {
+            let lag = crate::sim::clock::mono_ns().saturating_sub(sent) as f64 / 1e6;
+            let lag = lag - self.rtt.as_secs_f64() * 1e3 / 2.0;
+            running_mean(&mut stats.close_lag_ms_mean, stats.closes, lag);
+            stats.close_lag_ms_max = stats.close_lag_ms_max.max(lag);
+        }
     }
 
     fn on_close(
         &mut self,
         window: u64,
     ) {
+        for state in self.link_log.take_stale() {
+            self.sent.remove_state(&state);
+            self.stats.frames_stale += 1;
+        }
         self.timeline.on_close(window);
         let confirmed = self.timeline.confirmed();
         let key = self.key(confirmed);
@@ -380,6 +485,8 @@ impl Host {
     }
 
     /// Windows between what the host knows and where the client is when a frame arrives.
+    /// From the ping RTT: a lead from the measured ack delay planned further ahead and
+    /// lost more hits to prediction depth than it gained in time (tested at RTT 250).
     fn lead(&self) -> u16 {
         return lead_windows(self.rtt, self.render_estimate, TICK);
     }
@@ -411,6 +518,7 @@ impl Host {
             HostModel::Oracle(oracle) => oracle,
         };
         let sent = &self.sent;
+        let plan_started = Instant::now();
         let planned = self.tree.plan(
             root,
             phase,
@@ -423,6 +531,10 @@ impl Host {
         self.candidates.clear();
         self.candidates
             .extend(planned.iter().filter(|c| c.window >= earliest).copied());
+        let plan_ms = plan_started.elapsed().as_secs_f64() * 1e3;
+        self.stats.plans += 1;
+        running_mean(&mut self.stats.plan_ms_mean, self.stats.plans, plan_ms);
+        self.stats.plan_ms_max = self.stats.plan_ms_max.max(plan_ms);
         self.next_candidate = 0;
         let wanted: HashSet<WorldState> = self.candidates.iter().map(|c| c.state).collect();
         for job in &self.inflight {
@@ -459,7 +571,7 @@ impl Host {
             }
             self.preempt_one();
             let key = self.key(top);
-            self.submit(key, true, window);
+            self.stats.critical_jobs += self.submit(key, true, window) as u64;
         }
     }
 
@@ -564,11 +676,11 @@ impl Host {
             self.free.push(done.frame);
             return;
         };
-        self.inflight.swap_remove(index);
+        let job = self.inflight.swap_remove(index);
         if done.outcome == RenderOutcome::Done {
             self.render_estimate = (self.render_estimate * 7 + done.render_time) / 8;
             done.frame.write_cells(&mut self.cells);
-            self.send_frame(done.key.state);
+            self.send_frame(done.key.state, job.critical);
         }
         self.free.push(done.frame);
         self.dispatch();
@@ -579,6 +691,7 @@ impl Host {
     fn send_frame(
         &mut self,
         state: WorldState,
+        urgent: bool,
     ) {
         if self.sent.contains_state(&state) {
             return;
@@ -591,7 +704,10 @@ impl Host {
             base: None,
         };
         let bytes = self.blob.len();
-        if self.send(msg, self.blob.clone(), true) {
+        let queued = self.send(msg, self.blob.clone(), urgent, Some(state));
+        self.stats.frames_sent += queued as u64;
+        self.stats.frames_dropped += (!queued) as u64;
+        if queued {
             self.next_frame = self.next_frame.wrapping_add(1).max(1);
             self.link.spend(bytes);
             self.frame_bytes_estimate = (self.frame_bytes_estimate * 7 + bytes) / 8;
@@ -600,21 +716,30 @@ impl Host {
         }
     }
 
-    /// Queues a message. Frames are dropped when the link is backed up, other messages wait.
+    /// Queues a message. Urgent messages wait for room. A speculative frame is dropped when
+    /// the queue is full, because it would arrive too late.
     fn send(
-        &self,
+        &mut self,
         msg: HostMsg,
         blob: Vec<u8>,
-        droppable: bool,
+        urgent: bool,
+        state: Option<WorldState>,
     ) -> bool {
-        let item = Outgoing { msg, blob };
-        if !droppable {
-            return self.out.send(item).is_ok();
-        }
-        return match self.out.try_send(item) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        let bytes = blob.len();
+        // Counted before the push, so the writer can never dequeue more than was queued.
+        self.link_log.queued(bytes);
+        let item = Outgoing {
+            msg,
+            blob,
+            queued_at: Instant::now(),
+            speculative: if urgent { None } else { state },
         };
+        if !self.out.push(item, urgent) {
+            self.link_log.dequeued(bytes);
+            return false;
+        }
+        self.flow.on_queued(bytes);
+        return true;
     }
 }
 

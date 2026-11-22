@@ -54,6 +54,12 @@ pub enum ClientMsg {
     Close {
         window: u64,
         shown: Option<u32>,
+        /// Message bytes read from the host so far, for the host's flow control.
+        #[serde(default)]
+        received_bytes: Option<u64>,
+        /// The client's clock when it sent this, for diagnostics on one machine only.
+        #[serde(default)]
+        sent_ns: Option<u64>,
     },
     Bye,
 }

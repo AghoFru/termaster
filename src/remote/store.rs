@@ -101,6 +101,17 @@ impl FrameStore {
         self.order.retain(|id| frames.contains_key(id));
     }
 
+    /// Forgets the frame for `state`, so it can be sent again.
+    pub fn remove_state(
+        &mut self,
+        state: &WorldState,
+    ) {
+        if let Some(id) = self.by_state.get(state).copied() {
+            self.remove(id);
+            self.order.retain(|old| *old != id);
+        }
+    }
+
     /// The decoded cells of frame `id`.
     pub fn cells(
         &self,
@@ -185,6 +196,17 @@ mod tests {
         store.insert_cells(201, state(201), &[0; 4], None, &[200, 199, 1]);
         assert!(store.contains(1));
         assert!(store.len() <= 8);
+    }
+
+    #[test]
+    fn a_removed_state_can_be_stored_again() {
+        let mut store = FrameStore::new(4, 4);
+        store.insert_cells(1, state(1), &[1; 4], None, &[]);
+        store.remove_state(&state(1));
+        assert!(!store.contains_state(&state(1)));
+        assert!(!store.contains(1));
+        store.insert_cells(2, state(1), &[1; 4], None, &[]);
+        assert_eq!(store.find_state(&state(1)), Some(2));
     }
 
     #[test]

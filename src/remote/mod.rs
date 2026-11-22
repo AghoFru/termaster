@@ -5,6 +5,7 @@ pub mod bench;
 pub mod client;
 pub mod coverage;
 pub mod delay;
+pub mod flow;
 pub mod host;
 pub mod proto;
 pub mod store;

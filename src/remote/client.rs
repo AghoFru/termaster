@@ -56,6 +56,12 @@ pub struct ClientStats {
     pub wrong_frames: u64,
     /// Windows where the client's state differs from the host's confirmed state.
     pub desyncs: u64,
+    /// Frames that arrived for a tick the client had already passed.
+    #[serde(default)]
+    pub frames_late: u64,
+    /// Mean ticks between a frame's state and the client's state when the frame arrived.
+    #[serde(default)]
+    pub mean_ticks_ahead: f64,
 }
 
 struct Options {
@@ -72,7 +78,7 @@ struct Options {
 pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
     let options = parse(args)?;
     let loaded = workload(&options.scene, "assets/magnolia.obj")?;
-    let (mut child, mut to_host, mut from_host, rtt) = connect(&options.command)?;
+    let (mut child, mut to_host, mut from_host, rtt, probe_bytes) = connect(&options.command)?;
 
     crossterm::terminal::enable_raw_mode()?;
     crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
@@ -93,7 +99,8 @@ pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
 
     let (events_tx, events) = sync_channel::<ClientEvent>(EVENT_QUEUE);
     let stop = AtomicBool::new(false);
-    let received = AtomicU64::new(0);
+    // The pong bytes count too: the host counts every message it writes.
+    let received = AtomicU64::new(probe_bytes);
     let stop_ref = &stop;
     let received_ref = &received;
     let child_ref = &mut child;
@@ -145,7 +152,9 @@ type HostWriter = BufWriter<ChildStdin>;
 type HostReader = BufReader<std::process::ChildStdout>;
 
 /// Starts the transport, waits for the host's marker, and measures the round trip.
-fn connect(command: &[String]) -> color_eyre::Result<(Child, HostWriter, HostReader, Duration)> {
+fn connect(
+    command: &[String]
+) -> color_eyre::Result<(Child, HostWriter, HostReader, Duration, u64)> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdin(Stdio::piped())
@@ -156,8 +165,8 @@ fn connect(command: &[String]) -> color_eyre::Result<(Child, HostWriter, HostRea
     let mut from_host = BufReader::new(child.stdout.take().ok_or_else(|| eyre!("no stdout"))?);
     // Send nothing before the marker: over a tty the host may still echo input.
     skip_to_marker(&mut from_host).wrap_err("wait for the host")?;
-    let rtt = measure_rtt(&mut to_host, &mut from_host)?;
-    return Ok((child, to_host, from_host, rtt));
+    let (rtt, probe_bytes) = measure_rtt(&mut to_host, &mut from_host)?;
+    return Ok((child, to_host, from_host, rtt, probe_bytes));
 }
 
 fn finish_child(child: &mut Child) {
@@ -206,21 +215,23 @@ fn parse(args: &[String]) -> color_eyre::Result<Options> {
 fn measure_rtt(
     to_host: &mut BufWriter<ChildStdin>,
     from_host: &mut impl std::io::Read,
-) -> color_eyre::Result<Duration> {
+) -> color_eyre::Result<(Duration, u64)> {
     let mut samples = Vec::with_capacity(PINGS);
     let mut buf = Vec::new();
+    let mut bytes = 0u64;
     for _ in 0..PINGS {
         let sent_ns = mono_ns();
         write_msg(to_host, &ClientMsg::Ping { t_ns: sent_ns }, &[])?;
         match read_msg::<HostMsg>(from_host, &mut buf)? {
-            Some((HostMsg::Pong { t_ns }, _, _)) if t_ns == sent_ns => {
+            Some((HostMsg::Pong { t_ns }, _, read)) if t_ns == sent_ns => {
+                bytes += read as u64;
                 samples.push(Duration::from_nanos(mono_ns() - sent_ns));
             }
             _ => return Err(eyre!("host did not answer the ping")),
         }
     }
     samples.sort();
-    return Ok(samples[PINGS / 2]);
+    return Ok((samples[PINGS / 2], bytes));
 }
 
 fn read_keys(
@@ -342,7 +353,7 @@ impl<'t> Session<'t> {
                 self.bytes_at_start = Some((*sent, received.load(Ordering::Relaxed)));
             }
             if now >= next_tick {
-                self.on_tick(to_host, sent)?;
+                self.on_tick(to_host, sent, received)?;
                 next_tick += TICK;
                 continue;
             }
@@ -391,10 +402,13 @@ impl<'t> Session<'t> {
         &mut self,
         to_host: &mut impl Write,
         sent: &mut u64,
+        received: &AtomicU64,
     ) -> color_eyre::Result<()> {
         let msg = ClientMsg::Close {
             window: self.window,
             shown: self.shown_frame,
+            received_bytes: Some(received.load(Ordering::Relaxed)),
+            sent_ns: Some(mono_ns()),
         };
         *sent += write_msg(to_host, &msg, &[])? as u64;
         self.window += 1;
@@ -453,6 +467,10 @@ impl<'t> Session<'t> {
                     return Ok(());
                 };
                 self.stats.frames_received += 1;
+                let ahead = state.anim_tick as f64 - self.state.anim_tick as f64;
+                let n = self.stats.frames_received as f64;
+                self.stats.mean_ticks_ahead += (ahead - self.stats.mean_ticks_ahead) / n;
+                self.stats.frames_late += (ahead < 0.0) as u64;
                 let pinned: Vec<u32> = self.recent_shown.iter().copied().collect();
                 let packed = base.is_none().then(|| blob.to_vec());
                 self.store.insert_cells(id, state, &cells, packed, &pinned);
