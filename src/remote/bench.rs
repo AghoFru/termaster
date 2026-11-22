@@ -23,6 +23,9 @@ const MAX_SECONDS: u64 = 600;
 pub struct RemoteResult {
     pub scene: String,
     pub arm: String,
+    /// Link condition: `clean` (constant delay) or `jitter-loss`.
+    #[serde(default = "clean_condition")]
+    pub condition: String,
     pub rtt_ms: u64,
     pub measured_rtt_ms: Option<f64>,
     pub seconds: u64,
@@ -33,7 +36,41 @@ pub struct RemoteResult {
     pub client: Option<ClientStats>,
 }
 
+fn clean_condition() -> String {
+    return "clean".to_string();
+}
+
+/// A netem link condition on top of the delay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkCondition {
+    /// Constant delay, no jitter, no loss.
+    Clean,
+    /// 5 ms normal jitter and 1% packet loss per direction. Jitter in netem also reorders
+    /// some packets, which TCP has to repair, as on a real lossy link.
+    JitterLoss,
+}
+
+impl LinkCondition {
+    fn parse(name: &str) -> color_eyre::Result<Self> {
+        return match name {
+            "clean" => Ok(Self::Clean),
+            "jitter-loss" => Ok(Self::JitterLoss),
+            _ => Err(eyre!(
+                "unknown condition {name:?}; use clean or jitter-loss"
+            )),
+        };
+    }
+
+    fn name(self) -> &'static str {
+        return match self {
+            Self::Clean => "clean",
+            Self::JitterLoss => "jitter-loss",
+        };
+    }
+}
+
 struct Args {
+    conditions: Vec<LinkCondition>,
     rtts: Vec<u64>,
     seconds: u64,
     scenes: Vec<String>,
@@ -53,14 +90,17 @@ pub fn bench_remote_main(args: &[String]) -> color_eyre::Result<()> {
     let args = parse(args)?;
     std::fs::create_dir_all(&args.out)?;
     let mut results = Vec::new();
-    for &rtt in &args.rtts {
-        if let Some(dev) = &args.netem_dev {
-            set_delay(dev, rtt)?;
-        }
-        for scene in &args.scenes {
-            for arm in &args.arms {
-                eprintln!("bench-remote: rtt {rtt} ms, scene {scene}, arm {arm}");
-                results.push(run_arm(&args, rtt, scene, arm)?);
+    for &condition in &args.conditions {
+        for &rtt in &args.rtts {
+            if let Some(dev) = &args.netem_dev {
+                set_link(dev, rtt, condition)?;
+            }
+            for scene in &args.scenes {
+                for arm in &args.arms {
+                    let name = condition.name();
+                    eprintln!("bench-remote: {name}, rtt {rtt} ms, scene {scene}, arm {arm}");
+                    results.push(run_arm(&args, condition, rtt, scene, arm)?);
+                }
             }
         }
     }
@@ -93,6 +133,10 @@ fn parse(args: &[String]) -> color_eyre::Result<Args> {
             .map(str::to_string)
             .collect()
     };
+    let conditions = list("--conditions", "clean")
+        .iter()
+        .map(|name| LinkCondition::parse(name))
+        .collect::<color_eyre::Result<Vec<_>>>()?;
     let rtts = list("--rtts", "50,100,250")
         .iter()
         .map(|v| v.parse().map_err(|_| eyre!("bad rtt {v:?}")))
@@ -104,6 +148,7 @@ fn parse(args: &[String]) -> color_eyre::Result<Args> {
         ));
     }
     return Ok(Args {
+        conditions,
         rtts,
         seconds,
         scenes: list("--scenes", "snake"),
@@ -123,15 +168,21 @@ fn parse(args: &[String]) -> color_eyre::Result<Args> {
 }
 
 /// Sets a one-way delay of half the round trip on `dev`, so a loopback round trip is `rtt`.
-fn set_delay(
+/// Each packet passes the loopback device once, so jitter and loss apply once per packet.
+fn set_link(
     dev: &str,
     rtt_ms: u64,
+    condition: LinkCondition,
 ) -> color_eyre::Result<()> {
     let one_way = format!("{}us", rtt_ms * 500);
+    let mut netem = vec![
+        "qdisc", "replace", "dev", dev, "root", "netem", "delay", &one_way,
+    ];
+    if condition == LinkCondition::JitterLoss {
+        netem.extend(["5ms", "distribution", "normal", "loss", "1%"]);
+    }
     let status = Command::new("tc")
-        .args([
-            "qdisc", "replace", "dev", dev, "root", "netem", "delay", &one_way,
-        ])
+        .args(&netem)
         .status()
         .wrap_err("run tc")?;
     if !status.success() {
@@ -159,17 +210,19 @@ fn transport(
 
 fn run_arm(
     args: &Args,
+    condition: LinkCondition,
     rtt: u64,
     scene: &str,
     arm: &str,
 ) -> color_eyre::Result<RemoteResult> {
-    let tag = format!("rtt{rtt}-{scene}-{arm}");
+    let tag = format!("{}-rtt{rtt}-{scene}-{arm}", condition.name());
     let loaded = workload(scene, "assets/magnolia.obj")?;
     let trace = bench_trace_for(None, &loaded, args.seed, args.seconds)?;
     let remote_trace = args.remote_dir.join(format!("{tag}-trace.json"));
     save_trace(&remote_trace, &trace)?;
     // SSH needs several round trips to connect, so the lead grows with the delay.
-    let lead = Duration::from_secs(3) + Duration::from_millis(16 * rtt);
+    // With loss, a lost handshake packet costs a retransmit timeout, so allow more time.
+    let lead = Duration::from_secs(4) + Duration::from_millis(20 * rtt);
     let start_ns = mono_ns() + lead.as_nanos() as u64;
     let app_seconds = lead.as_secs() + 1 + args.seconds + 1;
     let dir = args.remote_dir.display();
@@ -250,6 +303,7 @@ fn run_arm(
     return Ok(RemoteResult {
         scene: scene.to_string(),
         arm: arm.to_string(),
+        condition: condition.name().to_string(),
         rtt_ms: rtt,
         measured_rtt_ms: client.as_ref().map(|c| c.rtt_ms),
         seconds: args.seconds,
@@ -269,10 +323,10 @@ fn path_pair(
 
 fn print_table(results: &[RemoteResult]) {
     println!(
-        "\n| RTT ms | scene | arm | key to drawn p50 / p95 / p99 ms | hit share | \
+        "\n| link | RTT ms | scene | arm | key to drawn p50 / p95 / p99 ms | hit share | \
          link KB/s | wrong frames | desyncs |"
     );
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|");
     for r in results {
         let e = &r.result;
         let changing = e.keys - e.noop_keys;
@@ -285,7 +339,8 @@ fn print_table(results: &[RemoteResult]) {
             _ => ("n/a".to_string(), "n/a".to_string(), "n/a".to_string()),
         };
         println!(
-            "| {} | {} | {} | {:.1} / {:.1} / {:.1} | {} | {:.0} | {} | {} |",
+            "| {} | {} | {} | {} | {:.1} / {:.1} / {:.1} | {} | {:.0} | {} | {} |",
+            r.condition,
             r.rtt_ms,
             r.scene,
             r.arm,
