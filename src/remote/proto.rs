@@ -9,6 +9,27 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const MAX_MESSAGE_BYTES: usize = 8 << 20;
+/// The host writes this before its first message. Over a tty, login messages and echo can
+/// come first, so the client skips bytes until it sees this marker.
+pub const SYNC_MARKER: &[u8] = b"\x00TERMASTER-HOST-READY\x00";
+const MAX_SYNC_SCAN: usize = 1 << 16;
+
+/// Reads and drops bytes up to and including `SYNC_MARKER`. Fails after 64 KiB.
+pub fn skip_to_marker(input: &mut impl Read) -> color_eyre::Result<()> {
+    let mut window: Vec<u8> = Vec::with_capacity(SYNC_MARKER.len());
+    let mut byte = [0u8; 1];
+    for _ in 0..MAX_SYNC_SCAN {
+        input.read_exact(&mut byte)?;
+        if window.len() == SYNC_MARKER.len() {
+            window.remove(0);
+        }
+        window.push(byte[0]);
+        if window == SYNC_MARKER {
+            return Ok(());
+        }
+    }
+    return Err(eyre!("no host marker in the first {MAX_SYNC_SCAN} bytes"));
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -219,6 +240,17 @@ mod tests {
         assert!(decode_diff(None, 4, &[0, 9, 1, 2]).is_none());
         assert!(decode_diff(Some(&[0; 3]), 4, &[]).is_none());
         assert!(decode_diff(None, 4, &[0xff; 12]).is_none());
+    }
+
+    #[test]
+    fn marker_skips_login_noise() {
+        let mut stream = b"Could not chdir to home directory\r\n".to_vec();
+        stream.extend_from_slice(SYNC_MARKER);
+        stream.extend_from_slice(b"rest");
+        let mut reader = stream.as_slice();
+        skip_to_marker(&mut reader).unwrap();
+        assert_eq!(reader, b"rest");
+        assert!(skip_to_marker(&mut b"no marker here".as_slice()).is_err());
     }
 
     #[test]

@@ -191,8 +191,9 @@ fn run_arm(
             } else {
                 "predict".to_string()
             };
+            // A tty makes OpenSSH set TCP_NODELAY. Raw mode keeps the bytes unchanged.
             let remote = format!(
-                "cd {dir} && exec {} serve --workers {}",
+                "stty raw -echo && cd {dir} && exec {} serve --workers {}",
                 args.remote_bin, args.workers
             );
             let mut command = vec![
@@ -211,7 +212,7 @@ fn run_arm(
             command.extend(path_pair("--log-json", &local_log)?);
             command.extend(path_pair("--stats-json", &stats_path)?);
             command.push("--".to_string());
-            command.extend(transport(args, &remote, false));
+            command.extend(transport(args, &remote, !args.ssh.is_empty()));
             command
         }
         _ => return Err(eyre!("unknown arm {arm:?}")),

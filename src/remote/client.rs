@@ -3,7 +3,9 @@
 //! becomes real. With no such frame it waits for the host, as plain SSH does.
 
 use crate::geometry::FrameBuffer;
-use crate::remote::proto::{ClientMsg, HostMsg, decode_diff, frame_hash, read_msg, write_msg};
+use crate::remote::proto::{
+    ClientMsg, HostMsg, decode_diff, frame_hash, read_msg, skip_to_marker, write_msg,
+};
 use crate::remote::store::FrameStore;
 use crate::sim::clock::{ClockMap, mono_ns};
 use crate::sim::keys::key_action;
@@ -73,6 +75,8 @@ pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
         .wrap_err("start the transport command")?;
     let mut to_host = BufWriter::new(child.stdin.take().ok_or_else(|| eyre!("no stdin"))?);
     let mut from_host = BufReader::new(child.stdout.take().ok_or_else(|| eyre!("no stdout"))?);
+    // Send nothing before the marker: over a tty the host may still echo input.
+    skip_to_marker(&mut from_host).wrap_err("wait for the host")?;
     let rtt = measure_rtt(&mut to_host, &mut from_host)?;
 
     crossterm::terminal::enable_raw_mode()?;

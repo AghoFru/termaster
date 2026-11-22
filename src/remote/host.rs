@@ -2,7 +2,9 @@
 //! renders the likely next states one round trip ahead, and streams them as cell diffs.
 
 use crate::geometry::FrameBuffer;
-use crate::remote::proto::{ClientMsg, HostMsg, encode_diff, frame_hash, read_msg, write_msg};
+use crate::remote::proto::{
+    ClientMsg, HostMsg, SYNC_MARKER, encode_diff, frame_hash, read_msg, write_msg,
+};
 use crate::remote::store::FrameStore;
 use crate::sim::plan::{Branch, MAX_BRANCHES, MAX_WINDOWS, Phase, PlanLimits, Planner};
 use crate::sim::pool::{ENGINE_CHANNEL_CAPACITY, EngineMsg, Job, RenderDone, WorkerPool};
@@ -95,6 +97,13 @@ fn read_client(events: &SyncSender<HostEvent>) {
 
 fn write_host(out: Receiver<Outgoing>) {
     let mut stdout = BufWriter::new(std::io::stdout().lock());
+    if stdout
+        .write_all(SYNC_MARKER)
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        return;
+    }
     for item in out {
         if write_msg(&mut stdout, &item.msg, &item.blob).is_err() {
             return;
