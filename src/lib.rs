@@ -5,6 +5,7 @@ pub mod game;
 pub mod geometry;
 pub mod groups;
 pub mod points;
+pub mod remote;
 pub mod scene;
 pub mod shapes;
 pub mod sim;

@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod cache;
 pub mod clock;
+pub mod keys;
 pub mod metrics;
 pub mod plain;
 pub mod plan;

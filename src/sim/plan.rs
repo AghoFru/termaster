@@ -6,7 +6,8 @@ use std::time::Duration;
 
 pub const MAX_BRANCHES: usize = 48;
 pub const MAX_BEAM: usize = 16;
-pub const MAX_WINDOWS: u8 = 6;
+/// Deep enough for a remote host to plan one 250 ms round trip ahead at 32 ms ticks.
+pub const MAX_WINDOWS: u8 = 12;
 pub const MAX_WORKERS: usize = 16;
 
 /// One future state that may need a frame, with its deadline window and probability.

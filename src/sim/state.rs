@@ -55,7 +55,7 @@ const PAN_STEP: f32 = 0.05;
 ///
 /// Every field is an integer, so equal inputs give bit-equal states. This makes state
 /// comparison exact and lets repeated states hit the frame cache.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorldState {
     pub anim_tick: u64,
     pub paused: bool,

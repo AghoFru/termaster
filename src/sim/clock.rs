@@ -3,7 +3,14 @@
 
 use std::time::Instant;
 
-/// CLOCK_MONOTONIC in nanoseconds. All processes on one machine read the same clock.
+// The clock `Instant` uses on each platform, so conversions are exact to the nanosecond.
+// CLOCK_MONOTONIC on macOS only has microsecond resolution.
+#[cfg(target_os = "macos")]
+const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+#[cfg(not(target_os = "macos"))]
+const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+/// A monotonic clock in nanoseconds. All processes on one machine read the same clock.
 pub fn mono_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -11,7 +18,7 @@ pub fn mono_ns() -> u64 {
     };
     // SAFETY: clock_gettime writes into the timespec we pass and reads nothing else.
     unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        libc::clock_gettime(CLOCK, &mut ts);
     }
     return ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
 }

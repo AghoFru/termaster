@@ -35,6 +35,38 @@ impl FrameBuffer {
             .resize(width as usize * height as usize, f32::INFINITY);
     }
 
+    /// Glyph byte and brightness of every cell, row by row: two bytes per cell.
+    pub fn write_cells(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.clear();
+        out.reserve(self.cells.len() * 2);
+        for (cell, light) in self.cells.iter().zip(&self.brightness) {
+            out.push(*cell);
+            out.push(*light);
+        }
+    }
+
+    /// Rebuilds a frame from `write_cells` output. Fails when the size does not match.
+    pub fn from_cells(
+        width: u16,
+        height: u16,
+        data: &[u8],
+    ) -> Option<FrameBuffer> {
+        let count = width as usize * height as usize;
+        if data.len() != count * 2 {
+            return None;
+        }
+        let mut frame = FrameBuffer::new();
+        frame.resize(width, height);
+        for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+            frame.cells[i] = pair[0];
+            frame.brightness[i] = pair[1];
+        }
+        return Some(frame);
+    }
+
     pub fn size(&self) -> (u16, u16) {
         return (self.width, self.height);
     }

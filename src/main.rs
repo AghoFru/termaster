@@ -14,16 +14,20 @@ use std::time::{Duration, Instant};
 use termaster::e2e::bench::bench_e2e_main;
 use termaster::export::{ExportConfig, export_frames};
 use termaster::geometry::FrameBuffer;
+use termaster::remote::bench::bench_remote_main;
+use termaster::remote::client::client_main;
+use termaster::remote::host::serve_main;
 use termaster::scene::save_scene;
 use termaster::sim::bench::{bench_main, bench_trace_for, spec_config};
 use termaster::sim::clock::ClockMap;
+use termaster::sim::keys::key_action;
 use termaster::sim::metrics::RunLog;
 use termaster::sim::plain::{PlainConfig, PlainLoop, run_plain};
 use termaster::sim::pool::{ENGINE_CHANNEL_CAPACITY, EngineMsg, InputEvent};
 use termaster::sim::present::{Presenter, draw_frame_id, draw_into};
 use termaster::sim::render::SceneStatic;
 use termaster::sim::spec::{ModelKind, SpecConfig, SpecEngine};
-use termaster::sim::state::{Action, FrameKey};
+use termaster::sim::state::FrameKey;
 use termaster::sim::trace::{MAX_TRACE_EVENTS, Oracle, TraceEvent, load_trace, save_trace};
 use termaster::sim::workload::{Workload, workload};
 
@@ -72,6 +76,14 @@ fn main() -> color_eyre::Result<()> {
     }
     if args.iter().any(|arg| arg == "bench-e2e") {
         return bench_e2e_main(&args);
+    }
+    if args.iter().any(|arg| arg == "bench-remote") {
+        return bench_remote_main(&args);
+    }
+    match args.get(1).map(String::as_str) {
+        Some("serve") => return serve_main(&args),
+        Some("client") => return client_main(&args),
+        _ => {}
     }
     let options = AppOptions::parse(&args)?;
     let loaded = workload(&options.scene, &options.mesh)?;
@@ -311,34 +323,6 @@ fn arg_string(
 ) -> Option<String> {
     let index = args.iter().position(|arg| arg == flag)?;
     return args.get(index + 1).cloned();
-}
-
-/// Scene keys: arrows turn the scene, w and s move it nearer and farther, a and d move it
-/// sideways. Snake keys: left and right (or a and d) turn. Space pauses, q quits.
-fn key_action(
-    code: KeyCode,
-    game: bool,
-) -> Option<Action> {
-    if game {
-        return match code {
-            KeyCode::Left | KeyCode::Char('a') => Some(Action::TurnLeft),
-            KeyCode::Right | KeyCode::Char('d') => Some(Action::TurnRight),
-            KeyCode::Char(' ') => Some(Action::TogglePause),
-            _ => None,
-        };
-    }
-    return match code {
-        KeyCode::Left => Some(Action::YawLeft),
-        KeyCode::Right => Some(Action::YawRight),
-        KeyCode::Up => Some(Action::PitchUp),
-        KeyCode::Down => Some(Action::PitchDown),
-        KeyCode::Char('w') => Some(Action::DollyIn),
-        KeyCode::Char('s') => Some(Action::DollyOut),
-        KeyCode::Char('a') => Some(Action::PanLeft),
-        KeyCode::Char('d') => Some(Action::PanRight),
-        KeyCode::Char(' ') => Some(Action::TogglePause),
-        _ => None,
-    };
 }
 
 /// Reads keys until quit. Returns the keys with their times from `start`, for `--record`.

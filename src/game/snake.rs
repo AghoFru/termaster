@@ -2,6 +2,7 @@
 //! speculative engine can copy, compare, and hash it like the rest of `WorldState`.
 
 use crate::sim::rng::mix64;
+use serde::{Deserialize, Serialize};
 
 pub const GRID: u8 = 12;
 pub const MAX_LEN: usize = 48;
@@ -10,7 +11,7 @@ pub const MOVE_TICKS: u8 = 6;
 const START_LEN: u8 = 3;
 
 /// Headings in clockwise order: north is +z, east is +x.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Heading {
     North,
     East,
@@ -52,7 +53,7 @@ impl Heading {
 }
 
 /// A grid cell. Both coordinates are below `GRID`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Cell {
     pub x: u8,
     pub z: u8,
@@ -79,9 +80,10 @@ impl Cell {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnakeState {
     /// `body[0]` is the head. Only the first `len` cells are in use.
+    #[serde(with = "body_serde")]
     body: [Cell; MAX_LEN],
     len: u8,
     heading: Heading,
@@ -209,6 +211,27 @@ impl SnakeState {
             }
         }
         self.food = Cell { x: 0, z: 0 };
+    }
+}
+
+// serde has no array impl past 32 elements, so the body travels as a list.
+mod body_serde {
+    use super::{Cell, MAX_LEN};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        body: &[Cell; MAX_LEN],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        return serializer.collect_seq(body.iter());
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D
+    ) -> Result<[Cell; MAX_LEN], D::Error> {
+        let list = Vec::<Cell>::deserialize(deserializer)?;
+        return <[Cell; MAX_LEN]>::try_from(list)
+            .map_err(|_| serde::de::Error::custom("snake body must have 48 cells"));
     }
 }
 
