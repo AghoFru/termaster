@@ -71,7 +71,10 @@ render timing differs.
 P(next outcome | last key, ticks since that key, hold length). The outcome is "no key" or
 one of the 11 actions. The context buckets separate a fresh press from a held key, so the
 model learns the key-repeat delay and the repeat rate. It has priors for "no key" and
-"same key", it learns online, and it halves a row when the row passes 256 counts. There is no
+"same key", it learns online, and it halves a row when the row passes 256 counts. The prior
+is hold-aware: for a key that repeats with no gap, "same key" is the likely outcome (6 to
+1 against "no key"). Before this, the cold model gave a held key's repeat 0.18 per window,
+and the remote host ranked the hold path below hundreds of other states. There is no
 ML dependency.
 
 ### 4. Merging
@@ -313,6 +316,9 @@ What the numbers show:
 
 ## Measurement 3: over SSH (`bench-remote`)
 
+This section describes the first remote client (commit 58019bd). Measurement 4 changes its
+host and compares the two.
+
 Plain SSH cannot hide the round trip: the terminal draws only what the host sends. So the
 remote version splits the app in two.
 
@@ -393,26 +399,163 @@ To reproduce on Linux: `scripts/remote-ssh-bench.sh WORK_DIR target/release/term
 50,100,250 --scenes snake,torus-field-large --seconds 20`.
 
 
+## Measurement 4: the remote client, second version
+
+The first remote client hid the round trip at RTT 50 and 100 but collapsed at RTT 250 (38%
+hits in the snake game, 8% on the torus field) and drew no key's frame at all at RTT 500.
+Its heavy-scene tail at RTT 100 was twice plain SSH. This version changes the host. The
+client and the protocol change only where noted.
+
+### What changed
+
+1. Nested speculation with an outcome graph (src/remote/tree.rs). A node is an exact
+   `WorldState`. An edge is a key inside a tick window or the tick that ends it. The host
+   searches best-first by path probability from the real state and grows branches from
+   branch states, so a second and third key inside one round trip can hit. Every key that
+   changes the state gets at least 5% of its parent's probability, and a second key in the
+   same window gets 5%, so keys the model misses are still covered when the budget allows.
+   The old planner kept at most 16 hypotheses, split them by predictor context, and stopped
+   at 48 branches and 12 windows. At RTT 500 its lead was capped at 9 windows, and the client
+   needs about 17, so every branch it sent was already in the past.
+2. Outcome merging. Paths that reach the same state are one node and one frame. In the snake
+   game a turn sets the heading for the next move, so the same turn pressed in any of the 6
+   ticks before a move gives the same state after it, and a second press of the same turn is
+   a no-op. A key with no effect merges into "no key".
+3. Budget scheduler. Unknown states are taken in probability order, within a CPU budget (at
+   most two speculative jobs per worker) and a link budget (a token bucket, 6 MiB/s by
+   default, `--link-kbps`). Each batch is submitted in deadline order. When one frame costs
+   more than a quarter of a tick, the search stops one window past the lead instead of three.
+4. Chain after a miss. The client sends each key at once and runs the same simulation, so the
+   host roots every plan at the real state: the confirmed windows plus the keys of the open
+   window. After a miss, the next plan already holds the missed key, and the next keys in that
+   round trip hit when their frames arrive. The missed key's own frame, and every state until
+   one round trip after it, still wait for the host.
+5. Strict priority for the frames the client needs first. On every new root, the most likely
+   state of each of the first three windows that can still arrive in time goes to a critical
+   lane. Workers take critical jobs first. When every worker is busy, the speculative job with
+   the latest deadline is cancelled (renders check the flag every 4096 triangles). Check
+   renders for the wrong-frame test run on their own thread and are skipped when it falls
+   behind, so they never delay a frame.
+6. Link pacing, found by the first run of this version. That run showed frames arriving 12 to
+   22 ticks after the client had passed their state at RTT 250 and 500. Diagnostics showed the
+   cause: the host's send queue held 256 frames, about 370 ms at the 1.8 MB/s that SSH carried
+   at RTT 500. Now the client acks the bytes it has read with every tick. The host keeps the
+   bytes in flight under a limit that halves when the queue-to-ack delay grows three ticks past
+   the measured round trip and grows 25% per round trip while it stays near it. The writer
+   sends urgent messages first and drops a speculative frame that waited more than two ticks,
+   and the host forgets that frame so it can send it again. Acks count bytes, not frame ids,
+   because urgent frames overtake queued ones.
+7. Frames are self-contained: the cells, deflated (`miniz_oxide`, already in the dependency
+   tree). A snake frame is about 1.6 KB (the old run-length diff: about 4.5 KB). A torus frame
+   is about 9.2 KB (about 18 KB). A diff against the parent frame was not smaller after
+   deflate (1.6 KB and 10.6 KB), so frames name no base and a lost base cannot break them.
+   Both sides keep frames deflated and prune past ticks.
+8. A shutdown deadlock is fixed. With many frames in flight, the client and the host each
+   stopped reading a full queue before joining the thread blocked on it.
+
+### Offline coverage model
+
+`src/remote/coverage.rs` replays a trace against the same host timeline and outcome graph,
+with a one-way delay, a render time, and worker lanes. It ignores link bandwidth. It gave
+these hit shares for the 60 s snake trace (render 0.2 ms, 6 workers), by speculative frames
+per tick:
+
+| RTT | 6 per tick | 12 | 24 | 48 | 96 |
+|---|---|---|---|---|---|
+| 50 ms | 100% | 100% | 100% | 100% | 100% |
+| 250 ms | 47% | 78% | 99% | 100% | 100% |
+| 500 ms | 12% | 24% | 42% | 67% | 97% |
+
+For the camera trace on the heavy scene (render 20 ms), the model reaches 46% at RTT 50 and
+35% at RTT 250 at any budget. Held keys repeat every 30 to 36 ms against a 32 ms tick, so
+the exact state of a held key in a given window has two or three likely values, and a state
+enters the search only one or two ticks before its deadline when the depth is capped.
+
+### Results
+
+Same method as measurement 3: Linux x86_64, real OpenSSH, netem on loopback, `ssh -tt` for both
+arms, 20 s per arm, seed 1, 200x56 cells, 6 host workers. Two link conditions:
+
+- clean: a constant delay of half the round trip each way.
+- jitter-loss: the same delay with 5 ms normal jitter and 1% packet loss each way. netem
+  jitter also reorders some packets, which TCP repairs.
+
+"Before" is the first client (commit 6bfe85d, which only adds the link conditions to
+58019bd). "After" is commit ed6de66. Plain SSH is from the after run. "(N never)"
+counts the keys that changed the state but whose frame the client never drew in the run.
+"No key frame drawn" means the first client drew no frame for any key in the run.
+
+| Link | RTT ms | Scene | Plain SSH key to drawn p50 / p95 / p99 ms | Before: client p50 / p95 / p99 ms | Before: hits | Before: link KB/s | After: client p50 / p95 / p99 ms | After: hits | After: link KB/s | After: wrong frames |
+|---|---|---|---|---|---|---|---|---|---|---|
+| clean | 50 | snake | 61.2 / 69.0 / 69.9 | 0.5 / 0.9 / 1.0 | 98% | 1413 | 0.5 / 1.2 / 1.3 | 100% | 1258 | 0 of 653 |
+| clean | 100 | snake | 109.9 / 117.9 / 119.0 | 0.6 / 19.9 / 33.1 | 94% | 1699 | 0.6 / 1.2 / 1.3 | 98% | 1978 | 0 of 643 |
+| clean | 250 | snake | 261.8 / 269.8 / 271.2 | 40.7 / 270.6 / 275.3 | 38% | 1259 | 0.8 / 1.3 / 162.7 | 97% | 3500 | 0 of 592 |
+| clean | 500 | snake | 513.8 / 521.6 / 908.0 | no key frame drawn | 0% | 1312 | 168.5 / 1574.4 / 2464.8 | 15% | 1791 | 0 of 190 |
+| clean | 50 | torus-field-large | 88.7 / 101.8 / 105.9 | 2.2 / 105.4 / 138.7 | 73% | 3249 | 2.2 / 54.1 / 93.1 | 81% | 2318 | 0 of 604 |
+| clean | 100 | torus-field-large | 139.3 / 155.9 / 159.1 | 2.7 / 245.8 / 324.9 | 59% | 2526 | 2.3 / 56.8 / 128.4 | 80% | 2511 | 0 of 574 |
+| clean | 250 | torus-field-large | 313.8 / 533.0 / 647.8 | 232.7 / 574.0 / 688.1 | 8% | 1452 | 2.8 / 165.5 / 387.3 | 57% | 2435 | 0 of 475 |
+| clean | 500 | torus-field-large | 716.5 / 1722.4 / 1921.8 | no key frame drawn | 0% | 1858 | 196.8 / 697.0 / 999.9 | 17% | 1987 | 0 of 323 |
+| jitter-loss | 50 | snake | 74.3 / 139.6 / 150.0 | 0.5 / 1.2 / 1.2 | 100% | 1404 | 0.5 / 1.2 / 1.4 | 100% | 1256 | 0 of 652 |
+| jitter-loss | 100 | snake | 133.7 / 219.4 / 274.9 | 0.9 / 64.8 / 73.0 | 89% | 1687 | 0.5 / 7.2 / 74.0 | 91% | 1886 | 0 of 613 |
+| jitter-loss | 250 | snake | 315.5 / 720.9 / 785.2 | 182.5 / 660.1 / 775.5 | 14% | 1136 | 68.5 / 667.7 / 837.4 | 42% | 2376 | 0 of 302 |
+| jitter-loss | 500 | snake | 673.4 / 1178.4 / 1259.7 | no key frame drawn | 0% | 1027 | 1894.2 / 5206.4 / 5521.0 (10 never) | 2% | 1008 | 0 of 28 |
+| jitter-loss | 50 | torus-field-large | 104.8 / 159.4 / 177.8 | 2.1 / 122.0 / 155.0 | 72% | 3351 | 2.7 / 91.1 / 110.6 | 70% | 2259 | 0 of 583 |
+| jitter-loss | 100 | torus-field-large | 185.8 / 304.8 / 358.5 | 22.7 / 408.3 / 480.0 | 43% | 2580 | 3.2 / 147.9 / 185.3 | 53% | 2303 | 0 of 503 |
+| jitter-loss | 250 | torus-field-large | 546.6 / 1038.1 / 1137.9 | 450.3 / 1975.0 / 2672.3 | 1% | 1509 | 213.2 / 975.3 / 1173.8 | 12% | 2079 | 0 of 236 |
+| jitter-loss | 500 | torus-field-large | 1568.3 / 2352.0 / 2545.8 | no key frame drawn | 0% | 965 | 7368.4 / 9214.5 / 9381.9 | 0% | 954 | 0 of 7 |
+
+What the numbers show:
+
+- Clean link, RTT 50 to 250: the new client hides the round trip for almost every key. In the
+  snake game at RTT 250, hits rose from 38% to 97%, and key to drawn is 0.8 / 1.3 / 162.7 ms
+  (p50 / p95 / p99) against 261.8 / 269.8 / 271.2 ms for plain SSH. On the torus field at
+  RTT 250, hits rose from 8% to 57% and the p50 fell from 313.8 ms (plain) to 2.8 ms.
+- The heavy-scene tail is fixed. At RTT 100 on the torus field, p95 / p99 are 56.8 / 128.4 ms
+  against 155.9 / 159.1 ms for plain SSH. The first client had 245.8 / 324.9 ms.
+- RTT 500, clean: the first client drew no key frame. The new one hits 15% (snake) and 17%
+  (torus), and its median is far below plain (168.5 ms against 513.8 ms, 196.8 ms against
+  716.5 ms). Its snake tail is worse than plain (p95 1574.4 ms against 521.6 ms). SSH carried
+  only about 1.8 MB/s at this RTT, and the offline model needs about 3 to 4 times that for
+  full coverage of the snake.
+- With jitter and 1% loss, RTT 50 and 100 keep most of the gain (snake p50 0.5 ms, torus p50
+  2.7 to 3.2 ms, with tails below plain). At RTT 250 the gain shrinks (snake 42% hits, p50
+  68.5 ms against 315.5 ms, tails as plain). At RTT 500 the new client is worse than plain
+  SSH (p50 1.9 s and 7.4 s against 0.7 s and 1.6 s): TCP retransmits stall the stream, frames
+  arrive about 13 ticks after the client has passed their state, and a client that draws only
+  exact-state frames waits on each of them. Plain SSH shows whatever arrives.
+- Link: in the snake game the new client takes 1.0 to 3.5 MB/s against about 0.35 MB/s for
+  plain SSH. On the torus field it takes less than plain SSH (2.1 to 2.5 MB/s against 4.5 to
+  5.6 MB/s at RTT 50 to 250).
+- Wrong frames: 0 in 6,978 checked frames of the new client, and 0 desyncs, in every cell.
+- Tested and not kept: a lead that followed the measured ack delay (it planned too far ahead
+  and lost hits at clean RTT 250), and a lead that grew while the client reported late frames
+  (no clear gain at RTT 250 and 500 with loss, within run-to-run noise).
+
 ## Limits
 
 - One machine per measurement, one trace, and one run per arm. Both machines ran other work
-  during the runs. Repeated short runs moved p99 values by a few ms locally.
+  during the runs. Repeated runs of one SSH cell moved hit shares by up to about 10 points
+  with jitter and loss.
 - The traces are scripted to look like a person, not recorded from one. `--record` saves a
   live session, but no such session was used for the tables.
 - Drawn ends when the emulator core has parsed the frame. GPU paint and display scan-out of a
   real terminal window are not measured. They add about one display refresh to every arm.
-- The SSH delay is a constant netem delay on loopback: no jitter, no loss, and no bandwidth
-  limit. On a slow link, the extra bytes of the client in the snake game would matter.
+- The SSH runs use netem on loopback: a fixed delay, with or without 5 ms jitter and 1% loss.
+  There is no bandwidth limit other than what SSH itself carries (about 3.6 MB/s at RTT 250
+  and 1.8 MB/s at RTT 500 here). The client's link use in the snake game, 3 to 10 times plain
+  SSH, would matter on a slow link.
+- With 1% loss at RTT 500 the new client is worse than plain SSH. It has no fallback that
+  shows a stale frame when every frame arrives late, because such a frame would not match the
+  client's state. A useful next step is a stall limit that falls back to plain display.
 - The client runs the game simulation, so client and host need the same game code. It does
   no rendering.
-- The predictor models the first key in each tick window. A second key in the same window is
-  a miss.
+- The camera trace on the heavy scene is limited by render cost and prediction: the offline
+  model stops near 46% (RTT 50) and 35% (RTT 250) at any budget.
 - The baseline renders a frame on one thread. A renderer that splits one frame over the same
   cores could cut the plain latency too. This work does not compare against that.
-- On the heavy scene over SSH the host is short of cores. The verification renders, one per
-  window, cost about 0.6 of a core there and make the tails worse.
 - The in-process table is from commit 88d36f8. Later commits added the game and the remote
-  path, and did not change the local hit path.
+  path, and changed the local predictor prior (hold-aware). The local hit path is unchanged,
+  but the in-process table was not rerun.
 - The `bench-fast` and `bench-real` features now mean "tick as fast as possible" with the
   plain engine.
 - The local benches ran on aarch64 (NEON paths), the SSH bench on x86_64 (baseline target).
