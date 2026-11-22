@@ -94,8 +94,12 @@ impl Predictor {
         let mut counts = Box::new([[0.0; OUTCOMES]; CONTEXTS]);
         for (slot, row) in counts.iter_mut().enumerate() {
             let last = slot / (SINCE_BUCKETS * RUN_BUCKETS);
+            let since = (slot / RUN_BUCKETS) % SINCE_BUCKETS;
+            let run = slot % RUN_BUCKETS;
+            // A key that repeats with no gap is held: terminal key repeat sends it again.
+            let held = last != 0 && run >= 1 && since <= 1;
             for (outcome, count) in row.iter_mut().enumerate() {
-                *count = prior_count(last, outcome);
+                *count = prior_count(last, held, outcome);
             }
         }
         return Self { counts };
@@ -128,15 +132,17 @@ impl Predictor {
 }
 
 // Before any data: idle is likely, repeating the last key is next, other keys are rare.
+// While a key is held, the next repeat is the likely outcome.
 fn prior_count(
     last: usize,
+    held: bool,
     outcome: usize,
 ) -> f32 {
     if outcome == 0 {
-        return 4.0;
+        return if held { 1.0 } else { 4.0 };
     }
     if outcome == last {
-        return 1.0;
+        return if held { 6.0 } else { 1.0 };
     }
     return 0.05;
 }
@@ -214,6 +220,20 @@ mod tests {
             outcome_action(argmax(&predictor.predict(&held))),
             Some(Action::PanRight)
         );
+    }
+
+    #[test]
+    fn the_prior_expects_a_held_key_to_repeat() {
+        let predictor = Predictor::new();
+        let mut held = InputContext::default();
+        for _ in 0..3 {
+            held.observe(Some(Action::YawLeft));
+        }
+        let probs = predictor.predict(&held);
+        assert_eq!(outcome_action(argmax(&probs)), Some(Action::YawLeft));
+        let mut fresh = InputContext::default();
+        fresh.observe(Some(Action::YawLeft));
+        assert_eq!(argmax(&predictor.predict(&fresh)), 0);
     }
 
     #[test]

@@ -2,9 +2,10 @@ use crate::geometry::FrameBuffer;
 use crate::sim::plan::MAX_WORKERS;
 use crate::sim::render::{RenderOutcome, Renderer, SceneStatic};
 use crate::sim::state::{Action, FrameKey};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,37 +41,102 @@ pub struct Job {
     pub job_id: u64,
 }
 
-/// A fixed set of render threads fed by a bounded job queue.
+#[derive(Default)]
+struct Lanes {
+    critical: VecDeque<Job>,
+    speculative: VecDeque<Job>,
+    closed: bool,
+}
+
+/// Two bounded lanes. Workers always take a critical job before a speculative one.
+struct JobQueue {
+    lanes: Mutex<Lanes>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl JobQueue {
+    fn push(
+        &self,
+        job: Job,
+        critical: bool,
+    ) -> Result<(), FrameBuffer> {
+        let Ok(mut lanes) = self.lanes.lock() else {
+            return Err(job.frame);
+        };
+        let lane = if critical {
+            &mut lanes.critical
+        } else {
+            &mut lanes.speculative
+        };
+        if lane.len() >= self.capacity {
+            return Err(job.frame);
+        }
+        lane.push_back(job);
+        drop(lanes);
+        self.ready.notify_one();
+        return Ok(());
+    }
+
+    /// Blocks for the next job. Returns `None` once the queue is closed.
+    fn pop(&self) -> Option<Job> {
+        let mut lanes = self.lanes.lock().ok()?;
+        loop {
+            if lanes.closed {
+                return None;
+            }
+            if let Some(job) = lanes.critical.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = lanes.speculative.pop_front() {
+                return Some(job);
+            }
+            lanes = self.ready.wait(lanes).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut lanes) = self.lanes.lock() {
+            lanes.closed = true;
+        }
+        self.ready.notify_all();
+    }
+}
+
+/// A fixed set of render threads fed by a bounded two-lane job queue.
 pub struct WorkerPool {
-    jobs: Option<SyncSender<Job>>,
+    queue: Arc<JobQueue>,
     handles: Vec<JoinHandle<()>>,
     workers: usize,
 }
 
 impl WorkerPool {
-    /// Starts `workers` threads (at most `MAX_WORKERS`). The job queue holds one job per
-    /// worker, so queued work never grows past twice the worker count.
+    /// Starts `workers` threads (at most `MAX_WORKERS`). Each lane holds one job per worker,
+    /// so queued work never grows past three times the worker count.
     pub fn new(
         scene: Arc<SceneStatic>,
         workers: usize,
         results: SyncSender<EngineMsg>,
     ) -> Self {
         let workers = workers.clamp(1, MAX_WORKERS);
-        let (jobs_tx, jobs_rx) = sync_channel::<Job>(workers);
-        let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+        let queue = Arc::new(JobQueue {
+            lanes: Mutex::new(Lanes::default()),
+            ready: Condvar::new(),
+            capacity: workers,
+        });
         let handles = (0..workers)
             .map(|index| {
                 let scene = scene.clone();
-                let jobs_rx = jobs_rx.clone();
+                let queue = queue.clone();
                 let results = results.clone();
                 std::thread::Builder::new()
                     .name(format!("spec-render-{index}"))
-                    .spawn(move || worker_loop(Renderer::new(scene), &jobs_rx, &results))
+                    .spawn(move || worker_loop(Renderer::new(scene), &queue, &results))
                     .expect("spawn render worker")
             })
             .collect();
         return Self {
-            jobs: Some(jobs_tx),
+            queue,
             handles,
             workers,
         };
@@ -80,25 +146,27 @@ impl WorkerPool {
         return self.workers;
     }
 
-    /// Queues a job. When the queue is full, gives back the job's frame buffer.
+    /// Queues a speculative job. When the lane is full, gives back the job's frame buffer.
     pub fn try_submit(
         &self,
         job: Job,
     ) -> Result<(), FrameBuffer> {
-        let Some(jobs) = &self.jobs else {
-            return Err(job.frame);
-        };
-        return match jobs.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(job)) | Err(TrySendError::Disconnected(job)) => Err(job.frame),
-        };
+        return self.queue.push(job, false);
+    }
+
+    /// Queues a job that the next free worker takes before any speculative job.
+    pub fn try_submit_critical(
+        &self,
+        job: Job,
+    ) -> Result<(), FrameBuffer> {
+        return self.queue.push(job, true);
     }
 }
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         // Closing the queue ends each worker after its current job.
-        self.jobs = None;
+        self.queue.close();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -107,19 +175,10 @@ impl Drop for WorkerPool {
 
 fn worker_loop(
     mut renderer: Renderer,
-    jobs: &Mutex<Receiver<Job>>,
+    queue: &JobQueue,
     results: &SyncSender<EngineMsg>,
 ) {
-    loop {
-        let job = {
-            let Ok(receiver) = jobs.lock() else {
-                return;
-            };
-            match receiver.recv() {
-                Ok(job) => job,
-                Err(_) => return,
-            }
-        };
+    while let Some(job) = queue.pop() {
         let Job {
             key,
             mut frame,
@@ -138,5 +197,41 @@ fn worker_loop(
         if results.send(EngineMsg::Rendered(Box::new(done))).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::state::WorldState;
+
+    fn job(id: u64) -> Job {
+        return Job {
+            key: FrameKey {
+                state: WorldState::default(),
+                width: 1,
+                height: 1,
+            },
+            frame: FrameBuffer::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            job_id: id,
+        };
+    }
+
+    #[test]
+    fn critical_jobs_go_first_and_lanes_are_bounded() {
+        let queue = JobQueue {
+            lanes: Mutex::new(Lanes::default()),
+            ready: Condvar::new(),
+            capacity: 2,
+        };
+        assert!(queue.push(job(1), false).is_ok());
+        assert!(queue.push(job(2), false).is_ok());
+        assert!(queue.push(job(3), false).is_err());
+        assert!(queue.push(job(4), true).is_ok());
+        assert_eq!(queue.pop().unwrap().job_id, 4);
+        assert_eq!(queue.pop().unwrap().job_id, 1);
+        queue.close();
+        assert!(queue.pop().is_none());
     }
 }
