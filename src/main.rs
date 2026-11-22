@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
+use termaster::e2e::bench::bench_e2e_main;
 use termaster::export::{ExportConfig, export_frames};
 use termaster::geometry::FrameBuffer;
 use termaster::scene::save_scene;
@@ -68,6 +69,9 @@ fn main() -> color_eyre::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "bench-predict") {
         return bench_main(&args);
+    }
+    if args.iter().any(|arg| arg == "bench-e2e") {
+        return bench_e2e_main(&args);
     }
     let options = AppOptions::parse(&args)?;
     let loaded = workload(&options.scene, &options.mesh)?;

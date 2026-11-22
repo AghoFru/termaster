@@ -1,4 +1,5 @@
 pub mod captions;
+pub mod e2e;
 pub mod export;
 pub mod game;
 pub mod geometry;
