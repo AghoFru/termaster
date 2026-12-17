@@ -18,7 +18,6 @@ use termaster::remote::bench::bench_remote_main;
 use termaster::remote::client::client_main;
 use termaster::remote::delay::delay_pipe_main;
 use termaster::remote::host::serve_main;
-use termaster::scene::save_scene;
 use termaster::sim::bench::{bench_main, bench_trace_for, spec_config};
 use termaster::sim::clock::ClockMap;
 use termaster::sim::keys::key_action;
@@ -170,7 +169,6 @@ fn connect(args: &[String]) -> color_eyre::Result<()> {
 fn play(args: &[String]) -> color_eyre::Result<()> {
     let options = AppOptions::parse(args)?;
     let loaded = workload(&options.scene, &options.mesh)?;
-    save_scene(&loaded.scene)?;
     return run_interactive(&options, loaded);
 }
 

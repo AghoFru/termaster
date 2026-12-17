@@ -1,11 +1,9 @@
 mod benchmarks;
 mod build;
-mod io;
 mod schema;
 
 pub use benchmarks::{cube_benchmark, magnolia_get_well_scene, spinning_donut_scene, torus_field};
 pub use build::build_runtime_scene;
-pub use io::{load_or_create_scene, save_scene};
 pub use schema::{SceneFile, SceneGroup, SceneLight, Shape};
 
 const DEFAULT_TORUS_MAJOR_SEGMENTS: usize = 12;
