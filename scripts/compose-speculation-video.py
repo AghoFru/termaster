@@ -6,8 +6,8 @@
 """Side-by-side video of two `termaster client` runs on the same key trace.
 
 Each run saves the frames it drew (`--frames-dir`) and a log (`--log-json`). The video shows, at
-each moment, the newest frame each run had drawn. A key marker flashes when a key is pressed, and
-each panel shows how long its latest key took to reach the screen.
+each moment, the newest frame each run had drawn, side by side and nothing else. The lag between
+the panels is the key-to-screen latency. The measured numbers are in the README.
 
 Usage:
   uv run scripts/compose-speculation-video.py \
@@ -28,14 +28,12 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 FPS = 30
 PANEL_MAX_W = 760
 PANEL_MAX_H = 430
-MARGIN = 24
-HEADER = 100
-FOOTER = 58
+PANEL_GAP = 24
 
 
 @dataclass
@@ -131,34 +129,17 @@ def main() -> None:
     end = max(left.shown_ns[-1], right.shown_ns[-1]) + 1_000_000_000
     total = (end - start) * FPS // 1_000_000_000
 
-    font = ImageFont.load_default(size=22)
-    small = ImageFont.load_default(size=17)
-    big = ImageFont.load_default(size=30)
-    width = PANEL_MAX_W * 2 + MARGIN * 3
-    height = HEADER + PANEL_MAX_H + FOOTER + MARGIN
+    width = PANEL_MAX_W * 2 + PANEL_GAP
+    height = PANEL_MAX_H
     cache: dict[Path, Image.Image] = {}
     work = Path(tempfile.mkdtemp(prefix="speculation-video-"))
     try:
         for n in range(total):
             now = start + n * 1_000_000_000 // FPS
-            canvas = Image.new("RGB", (width, height), (18, 18, 22))
-            draw = ImageDraw.Draw(canvas)
-            draw.text((MARGIN, 14), "Same key trace, same client and host. The only difference is "
-                      "speculative frames.", fill=(220, 220, 220), font=small)
-            draw.text((MARGIN, 42), f"Simulated round trip {args.rtt_ms} ms, delay applied to "
-                      "both directions of each run.", fill=(180, 180, 180), font=small)
+            canvas = Image.new("RGB", (width, height), (0, 0, 0))
             for slot, run in enumerate((left, right)):
-                x = MARGIN + slot * (PANEL_MAX_W + MARGIN)
-                image, note = panel_image(run, now, cache)
-                draw.text((x, HEADER - 34), run.label, fill=(255, 255, 255), font=font)
-                canvas.paste(image, (x, HEADER))
-                draw.text((x, HEADER + PANEL_MAX_H + 8), note, fill=(230, 200, 90), font=font)
-                if pressed_recently(run, now, 150_000_000):
-                    draw.text((x + PANEL_MAX_W - 90, HEADER - 34), "KEY", fill=(255, 90, 90),
-                              font=big)
-            t_ms = (now - start) / 1e6
-            draw.text((MARGIN, height - 36), f"t = {t_ms / 1000:5.2f} s", fill=(160, 160, 160),
-                      font=small)
+                image, _ = panel_image(run, now, cache)
+                canvas.paste(image, (slot * (PANEL_MAX_W + PANEL_GAP), 0))
             canvas.save(work / f"{n:06d}.png")
         subprocess.run(
             [

@@ -9,17 +9,21 @@ will produce, so a key can show on screen before the network round trip ends.
 
 ## Results at 250 ms round trip
 
-Snake game at 250 ms round trip. The delay is `termaster delay-pipe`, applied to both
-directions. Median of 3 runs, 20 s each, on the Mac. Speculation off is the plain engine's
-terminal output with no speculative frames, under the same delay.
+Snake game. Each run is 20 s, and the table shows the median of 3 runs. The round trip is
+simulated on the Mac with `termaster delay-pipe`, which adds the delay in both directions. This
+is a local test, not SSH.
 
 | Run | Median key to screen | p95 | p99 | Keys shown from a predicted frame | Wrong frames | Link KB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Speculation on | 2.0 ms | 7.0 ms | 7.9 ms | 100% | 0 of 1919 | 4303 |
-| Speculation off | 258.5 ms | 265.1 ms | 266.6 ms | 0% | n/a | 322 |
+| Speculation on | 1.5 ms | 3.6 ms | 4.7 ms | 100% | 0 of about 640 checked | 4307 |
+| Speculation off (client, no branches) | 382 ms | 1225 ms | 1434 ms | 0% | 0 of about 250 checked | 137 |
+| Plain output, no speculation | 263 ms | 271 ms | 272 ms | n/a | n/a | 331 |
 
-Speculation on sends about 13 times the bytes of speculation off in this run. The video's right panel
-is the client with the host planning no branches, from an earlier run.
+Speculation on sends about 13 times the bytes of plain output. Speculation off is slower than
+plain output. The cause is not isolated yet.
+
+The side-by-side video is [docs/videos/speculation-rtt250.mp4](docs/videos/speculation-rtt250.mp4).
+The left panel has speculation. The right panel does not. Lag between the panels is the latency.
 
 Linux SSH numbers and the full method are in [docs/input-prediction.md](docs/input-prediction.md).
 

@@ -632,8 +632,13 @@ seed 1, 200x56 cells, release build, Apple M1 Ultra. Load averaged about 5 on 20
 | 250 | unlimited | plain | 258.5 / 265.1 / 266.6 | n/a | 322 | n/a |
 | 500 | unlimited | client | 1.3 / 3.2 / 137.8 | 95% | 10059 | 0 of 1859 |
 | 500 | unlimited | plain | 509.7 / 514.5 / 517.0 | n/a | 331 | n/a |
+| 250 | unlimited | client, no branches (`--no-speculate`) | 382 / 1225 / 1434 | 0% | 137 | 0 of about 250 |
 | 250 | window 900 KiB | client | not measurable: 5 keys drawn per run, 193 of 198 never drawn | 2% | 3727 | 0 of 58 |
 | 500 | window 900 KiB | client | 137.2 on 3 drawn keys per run, 195 of 198 never drawn | 0% | 1839 | 0 of 17 |
+
+The 250 ms rows above are medians of 3 runs, from a second session. Speculation on is
+1.5 / 3.6 / 4.7 ms. Plain output is 263 / 271 / 272 ms. The client with no branches is slower
+than plain output, at 382 / 1225 / 1434 ms. The cause is not isolated yet.
 
 No desyncs in any run. The plain arm's median follows the RTT (258 ms at 250, 510 ms at 500),
 so the delay reaches the plain arm too. The earlier local plain arm had no delay, which is why
