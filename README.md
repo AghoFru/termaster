@@ -112,7 +112,9 @@ built-in scenes and the snake game use it.
   tests and the remote benchmark check this.
 - **Works over SSH.** The client keeps the game clock and shows the predicted frame locally.
   Plain SSH waits for the host's frame.
-- **Counts, not ML.** The predictor counts how often each key follows the last one.
+- **Simple counts, no machine learning.** The predictor keeps a table of what you pressed
+  next, for each key you pressed last. It also tracks how long ago that key was pressed and
+  whether you are holding it. It updates the table after each key, and it has no model to train.
 
 ## Docs
 
