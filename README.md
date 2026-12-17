@@ -9,9 +9,8 @@ will produce, so a key can show on screen before the network round trip ends.
 
 ## Results at 250 ms round trip
 
-Snake game. Each run is 20 s, and the table shows the median of 3 runs. The round trip is
-simulated on the Mac with `termaster delay-pipe`, which adds the delay in both directions. This
-is a local test, not SSH.
+Snake game at 250 ms round trip. Median of 3 runs, 20 s each. The delay comes from
+`termaster delay-pipe`, applied in both directions.
 
 | Run | Median key to screen | p95 | p99 | Keys shown from a predicted frame | Wrong frames | Link KB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
