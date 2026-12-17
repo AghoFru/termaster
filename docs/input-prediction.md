@@ -556,8 +556,10 @@ What the numbers show:
 - The in-process table is from commit 88d36f8. Later commits added the game and the remote
   path, and changed the local predictor prior (hold-aware). The local hit path is unchanged,
   but the in-process table was not rerun.
-- The `bench-fast` and `bench-real` features now mean "tick as fast as possible" with the
-  plain engine.
+- The `bench-fast` and `bench-real` Cargo features were removed. They changed the game tick,
+  so one build could change what the game does. Every run now uses the 32 ms tick. Any
+  number from a build with those features predates this change and cannot be reproduced
+  from the current tree.
 - The local benches ran on aarch64 (NEON paths), the SSH bench on x86_64 (baseline target).
   The test suite passes on both, and on x86_64 with AVX-512.
 

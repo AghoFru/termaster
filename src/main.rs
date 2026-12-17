@@ -38,11 +38,59 @@ const DEFAULT_MAGNOLIA_MESH_PATH: &str = "assets/magnolia.obj";
 const MAX_DEFAULT_WORKERS: usize = 6;
 const LOG_RECORDS: usize = 1 << 16;
 
-// The bench features tick as fast as the loop allows, as their old game loops did.
-#[cfg(any(feature = "bench-fast", feature = "bench-real"))]
-const GAME_TICK: Duration = Duration::ZERO;
-#[cfg(not(any(feature = "bench-fast", feature = "bench-real")))]
+/// One game tick. The predictor and the planner assume this rate, so it is not a flag.
 const GAME_TICK: Duration = Duration::from_millis(32);
+
+const USAGE: &str = "\
+termaster [--scene NAME] [--workers N] [--no-predict] [--hud]
+    play a scene in the terminal
+termaster export --video FILE.mp4|FILE.gif [--scene NAME] [--seconds N]
+    render a scene, or a scripted snake game, to a video
+termaster serve [--workers N]
+    remote host: reads the client on stdin, writes frames on stdout
+termaster client [--scene NAME] -- COMMAND...
+    local side of a remote session; COMMAND starts the host, e.g. ssh -tt HOST termaster serve
+termaster bench-predict | bench-e2e | bench-remote
+    benchmarks, see docs/input-prediction.md
+
+Scenes: torus-field (default), torus-field-large, donut, magnolia, snake";
+
+/// The mode a command line asks for. The first argument picks it, and a flag keeps play mode.
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Play,
+    Export,
+    Serve,
+    Client,
+    DelayPipe,
+    BenchPredict,
+    BenchE2e,
+    BenchRemote,
+    Help,
+}
+
+fn mode(args: &[String]) -> color_eyre::Result<Mode> {
+    let Some(word) = args.get(1) else {
+        return Ok(Mode::Play);
+    };
+    return Ok(match word.as_str() {
+        "play" => Mode::Play,
+        "export" => Mode::Export,
+        "serve" => Mode::Serve,
+        "client" => Mode::Client,
+        "delay-pipe" => Mode::DelayPipe,
+        "bench-predict" => Mode::BenchPredict,
+        "bench-e2e" => Mode::BenchE2e,
+        "bench-remote" => Mode::BenchRemote,
+        "help" | "--help" | "-h" => Mode::Help,
+        flag if flag.starts_with('-') => Mode::Play,
+        other => {
+            return Err(color_eyre::eyre::eyre!(
+                "unknown command {other:?}\n\n{USAGE}"
+            ));
+        }
+    });
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModelChoice {
@@ -72,33 +120,36 @@ fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
 
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|arg| arg == "bench-predict") {
-        return bench_main(&args);
-    }
-    if args.iter().any(|arg| arg == "bench-e2e") {
-        return bench_e2e_main(&args);
-    }
-    if args.iter().any(|arg| arg == "bench-remote") {
-        return bench_remote_main(&args);
-    }
-    match args.get(1).map(String::as_str) {
-        Some("serve") => return serve_main(&args),
-        Some("client") => return client_main(&args),
-        Some("delay-pipe") => return delay_pipe_main(&args),
-        _ => {}
-    }
-    let options = AppOptions::parse(&args)?;
+    return match mode(&args)? {
+        Mode::Play => play(&args),
+        Mode::Export => export_video(&args),
+        Mode::Serve => serve_main(&args),
+        Mode::Client => client_main(&args),
+        Mode::DelayPipe => delay_pipe_main(&args),
+        Mode::BenchPredict => bench_main(&args),
+        Mode::BenchE2e => bench_e2e_main(&args),
+        Mode::BenchRemote => bench_remote_main(&args),
+        Mode::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    };
+}
+
+fn play(args: &[String]) -> color_eyre::Result<()> {
+    let options = AppOptions::parse(args)?;
     let loaded = workload(&options.scene, &options.mesh)?;
-
-    if args.iter().any(|arg| arg == "export") {
-        let config = ExportConfig::from_args(&args)?;
-        let trace = bench_trace_for(options.trace.as_deref(), &loaded, 1, config.seconds())?;
-        export_frames(&loaded, &trace, config)?;
-        return Ok(());
-    }
-
     save_scene(&loaded.scene)?;
     return run_interactive(&options, loaded);
+}
+
+fn export_video(args: &[String]) -> color_eyre::Result<()> {
+    let options = AppOptions::parse(args)?;
+    let loaded = workload(&options.scene, &options.mesh)?;
+    let config = ExportConfig::from_args(args)?;
+    let trace = bench_trace_for(options.trace.as_deref(), &loaded, 1, config.seconds())?;
+    export_frames(&loaded, &trace, config)?;
+    return Ok(());
 }
 
 impl AppOptions {
@@ -131,7 +182,7 @@ impl AppOptions {
             scene: scene_name(args),
             mesh: arg_string(args, "--mesh")
                 .unwrap_or_else(|| DEFAULT_MAGNOLIA_MESH_PATH.to_string()),
-            predict: !has("--no-predict") && GAME_TICK > Duration::ZERO,
+            predict: !has("--no-predict"),
             plain_loop,
             model,
             trace: arg_string(args, "--trace"),
@@ -148,15 +199,7 @@ impl AppOptions {
 }
 
 fn scene_name(args: &[String]) -> String {
-    if let Some(name) = arg_string(args, "--select_scene").or_else(|| arg_string(args, "--scene")) {
-        return name;
-    }
-    for name in ["magnolia", "donut", "snake"] {
-        if args.iter().any(|arg| arg == name) {
-            return name.to_string();
-        }
-    }
-    return "torus-field".to_string();
+    return arg_string(args, "--scene").unwrap_or_else(|| "torus-field".to_string());
 }
 
 fn run_interactive(
@@ -367,4 +410,54 @@ fn get_input(
         }
     }
     Ok(recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        return std::iter::once("termaster")
+            .chain(words.iter().copied())
+            .map(String::from)
+            .collect();
+    }
+
+    #[test]
+    fn first_argument_picks_the_mode() {
+        assert_eq!(mode(&argv(&[])).unwrap(), Mode::Play);
+        assert_eq!(mode(&argv(&["--scene", "snake"])).unwrap(), Mode::Play);
+        assert_eq!(
+            mode(&argv(&["export", "--video", "a.gif"])).unwrap(),
+            Mode::Export
+        );
+        assert_eq!(
+            mode(&argv(&["bench-predict", "--child"])).unwrap(),
+            Mode::BenchPredict
+        );
+        assert_eq!(mode(&argv(&["client", "--", "ssh"])).unwrap(), Mode::Client);
+        assert_eq!(mode(&argv(&["serve"])).unwrap(), Mode::Serve);
+        assert_eq!(mode(&argv(&["--help"])).unwrap(), Mode::Help);
+    }
+
+    #[test]
+    fn a_later_word_does_not_pick_a_mode() {
+        // Before this rule, any argument named "export" or "bench-e2e" changed the mode.
+        assert_eq!(mode(&argv(&["--scene", "export"])).unwrap(), Mode::Play);
+        assert_eq!(
+            mode(&argv(&["--label", "bench-remote"])).unwrap(),
+            Mode::Play
+        );
+    }
+
+    #[test]
+    fn an_unknown_command_is_an_error() {
+        assert!(mode(&argv(&["snake"])).is_err());
+    }
+
+    #[test]
+    fn scene_comes_only_from_the_scene_flag() {
+        assert_eq!(scene_name(&argv(&["snake"])), "torus-field");
+        assert_eq!(scene_name(&argv(&["--scene", "snake"])), "snake");
+    }
 }
