@@ -48,6 +48,8 @@ termaster export --video FILE.mp4|FILE.gif [--scene NAME] [--seconds N]
     render a scene, or a scripted snake game, to a video
 termaster serve [--workers N]
     remote host: reads the client on stdin, writes frames on stdout
+termaster connect HOST [--scene NAME] [--remote-bin PATH]
+    play on a host over SSH with speculative frames
 termaster client [--scene NAME] -- COMMAND...
     local side of a remote session; COMMAND starts the host, e.g. ssh -tt HOST termaster serve
 termaster bench-predict | bench-e2e | bench-remote
@@ -62,6 +64,7 @@ enum Mode {
     Export,
     Serve,
     Client,
+    Connect,
     DelayPipe,
     BenchPredict,
     BenchE2e,
@@ -78,6 +81,7 @@ fn mode(args: &[String]) -> color_eyre::Result<Mode> {
         "export" => Mode::Export,
         "serve" => Mode::Serve,
         "client" => Mode::Client,
+        "connect" => Mode::Connect,
         "delay-pipe" => Mode::DelayPipe,
         "bench-predict" => Mode::BenchPredict,
         "bench-e2e" => Mode::BenchE2e,
@@ -125,6 +129,7 @@ fn main() -> color_eyre::Result<()> {
         Mode::Export => export_video(&args),
         Mode::Serve => serve_main(&args),
         Mode::Client => client_main(&args),
+        Mode::Connect => connect(&args),
         Mode::DelayPipe => delay_pipe_main(&args),
         Mode::BenchPredict => bench_main(&args),
         Mode::BenchE2e => bench_e2e_main(&args),
@@ -134,6 +139,32 @@ fn main() -> color_eyre::Result<()> {
             Ok(())
         }
     };
+}
+
+/// `termaster connect HOST`: the client, with `ssh -tt HOST termaster serve` as its transport.
+fn connect(args: &[String]) -> color_eyre::Result<()> {
+    let host = args
+        .get(2)
+        .filter(|word| !word.starts_with('-'))
+        .ok_or_else(|| color_eyre::eyre::eyre!("usage: termaster connect HOST\n\n{USAGE}"))?;
+    let scene = arg_string(args, "--scene").unwrap_or_else(|| "snake".to_string());
+    let remote_bin = arg_string(args, "--remote-bin").unwrap_or_else(|| "termaster".to_string());
+    let client_args: Vec<String> = [
+        args[0].as_str(),
+        "client",
+        "--scene",
+        &scene,
+        "--",
+        "ssh",
+        "-tt",
+        host,
+        &remote_bin,
+        "serve",
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .collect();
+    return client_main(&client_args);
 }
 
 fn play(args: &[String]) -> color_eyre::Result<()> {
@@ -437,6 +468,7 @@ mod tests {
         );
         assert_eq!(mode(&argv(&["client", "--", "ssh"])).unwrap(), Mode::Client);
         assert_eq!(mode(&argv(&["serve"])).unwrap(), Mode::Serve);
+        assert_eq!(mode(&argv(&["connect", "host"])).unwrap(), Mode::Connect);
         assert_eq!(mode(&argv(&["--help"])).unwrap(), Mode::Help);
     }
 

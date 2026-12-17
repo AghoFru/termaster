@@ -323,7 +323,7 @@ fn arm_command(
         );
         return Ok(transport(args, &remote, true, rtt));
     }
-    if arm != "client" && arm != "client-perfect" {
+    if !matches!(arm, "client" | "client-perfect" | "client-nospec") {
         return Err(eyre!("unknown arm {arm:?}"));
     }
     let model = if arm == "client-perfect" {
@@ -332,10 +332,17 @@ fn arm_command(
         "predict".to_string()
     };
     // A tty makes OpenSSH set TCP_NODELAY. Raw mode keeps the bytes unchanged.
+    let speculate = if arm == "client-nospec" {
+        " --no-speculate"
+    } else {
+        ""
+    };
     let remote = format!(
-        "if [ -t 0 ]; then stty raw -echo; fi; cd {dir} && exec {} serve --workers {}",
+        "if [ -t 0 ]; then stty raw -echo; fi; cd {dir} && exec {} serve --workers {}{speculate}",
         args.remote_bin, args.workers
     );
+    let frames = paths.local_log.with_file_name(format!("{tag}-frames"));
+    std::fs::create_dir_all(&frames)?;
     let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
     for part in [
         "client",
@@ -351,6 +358,7 @@ fn arm_command(
     command.extend(["--start-ns".to_string(), start_ns.to_string()]);
     command.extend(path_pair("--log-json", paths.local_log)?);
     command.extend(path_pair("--stats-json", paths.stats)?);
+    command.extend(path_pair("--frames-dir", &frames)?);
     command.push("--".to_string());
     command.extend(transport(args, &remote, !args.ssh.is_empty(), rtt));
     return Ok(command);

@@ -89,7 +89,16 @@ pub fn serve_main(args: &[String]) -> color_eyre::Result<()> {
     let writer = std::thread::spawn(move || write_host(&writer_out, &writer_log));
 
     let hello = wait_for_hello(&events, &out)?;
-    let mut host = Host::start(hello, workers, link_kib, events_tx, out.clone(), link_log)?;
+    let speculate = !args.iter().any(|arg| arg == "--no-speculate");
+    let mut host = Host::start(
+        hello,
+        workers,
+        link_kib,
+        events_tx,
+        out.clone(),
+        link_log,
+        speculate,
+    )?;
     host.run(&events)?;
     // Drop the event queue first: a worker blocked on a full result queue then fails its
     // send and ends, so dropping the pool can join it.
@@ -315,6 +324,8 @@ enum HostModel {
 }
 
 struct Host {
+    /// False for the no-speculation arm: the host plans no branches, only the real states.
+    speculate: bool,
     pool: WorkerPool,
     model: HostModel,
     timeline: HostTimeline,
@@ -351,6 +362,7 @@ impl Host {
         events: SyncSender<HostEvent>,
         out: Arc<OutQueue<Outgoing>>,
         link_log: Arc<LinkLog>,
+        speculate: bool,
     ) -> color_eyre::Result<Host> {
         let loaded = workload(&hello.scene, "assets/magnolia.obj")?;
         let scene = SceneStatic::from_scene_file(&loaded.scene)?;
@@ -371,6 +383,7 @@ impl Host {
         let link = LinkBudget::new(link_kib * 1024);
         let rtt = hello.rtt;
         return Ok(Host {
+            speculate,
             pool,
             model,
             timeline: HostTimeline::new(loaded.initial),
@@ -507,7 +520,7 @@ impl Host {
             depth_windows: lead + if self.heavy() { 1 } else { 3 },
             min_window: earliest,
             max_visit: 8192,
-            max_candidates: MAX_CANDIDATES,
+            max_candidates: if self.speculate { MAX_CANDIDATES } else { 0 },
             min_prob: 1e-6,
             key_floor: 0.05,
             second_key: 0.05,

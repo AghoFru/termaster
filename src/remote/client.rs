@@ -65,6 +65,7 @@ pub struct ClientStats {
 }
 
 struct Options {
+    frames_dir: Option<std::path::PathBuf>,
     scene: String,
     seconds: u64,
     start_ns: Option<u64>,
@@ -118,6 +119,7 @@ pub fn client_main(args: &[String]) -> color_eyre::Result<()> {
             &mut terminal,
             options.frame_id,
         );
+        session.frames_dir = options.frames_dir.clone();
         session.stats.rtt_ms = rtt.as_secs_f64() * 1e3;
         let start = clock.to_instant(start_ns);
         let end = start + Duration::from_secs(options.seconds);
@@ -201,6 +203,7 @@ fn parse(args: &[String]) -> color_eyre::Result<Options> {
             .transpose()
     };
     return Ok(Options {
+        frames_dir: value("--frames-dir").map(std::path::PathBuf::from),
         scene: value("--scene").unwrap_or_else(|| "snake".to_string()),
         seconds: number("--seconds")?.unwrap_or(60).clamp(1, 3600),
         start_ns: number("--start-ns")?,
@@ -300,6 +303,8 @@ struct Session<'t> {
     log: RunLog,
     stats: ClientStats,
     frame_id: bool,
+    /// When set, every frame the client draws is saved here as a PPM named by its time.
+    frames_dir: Option<std::path::PathBuf>,
     /// Bytes sent and received when tick 0 started.
     bytes_at_start: Option<(u64, u64)>,
 }
@@ -330,6 +335,7 @@ impl<'t> Session<'t> {
             log: RunLog::with_capacity(1 << 16),
             stats: ClientStats::default(),
             frame_id,
+            frames_dir: None,
             bytes_at_start: None,
         };
     }
@@ -521,6 +527,12 @@ impl<'t> Session<'t> {
         let hash = frame_hash(&cells);
         let frame = FrameBuffer::from_cells(self.width, self.height, &cells)
             .ok_or_else(|| eyre!("frame {id} has the wrong size"))?;
+        if let Some(dir) = &self.frames_dir {
+            let path = dir.join(format!("{:020}.ppm", mono_ns()));
+            frame
+                .write_ppm(&path, 2)
+                .map_err(|err| eyre!("write {}: {err}", path.display()))?;
+        }
         let ready_at = Instant::now();
         let version = self.version;
         let frame_id = self.frame_id;

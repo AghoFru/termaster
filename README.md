@@ -27,11 +27,14 @@ termaster --scene magnolia             # heavy scene, 390k triangles
 termaster --help                       # every command and flag
 ```
 
-Remote play over SSH. Install termaster on the host too, and run the same version on both:
+Play on a host over SSH. Install termaster on the host too, and run the same version on both:
 
 ```sh
-termaster client --scene snake -- ssh -tt user@host termaster serve
+termaster connect user@host --scene snake
 ```
+
+`connect` runs `ssh -tt HOST termaster serve` as the transport. Use `--remote-bin PATH` if the
+host's binary is not on its `PATH`.
 
 Render a video of the game:
 
@@ -40,6 +43,21 @@ termaster export --scene snake --seconds 8 --video snake.gif
 ```
 
 ![Snake game rendered by termaster export, with a scripted player](docs/images/snake-demo.gif)
+
+## Speculation on and off
+
+The same key trace, 250 ms round trip, both runs through the same client and host. The left
+panel has speculative frames. The right panel does not. The host plans no branches in that run.
+
+[Watch the side-by-side video (22 s, MP4)](docs/videos/speculation-rtt250.mp4)
+
+| Run | Median key to screen | Keys shown from a predicted frame | Wrong frames |
+| --- | ---: | ---: | ---: |
+| Speculation on | 2.3 ms | 100% | 0 of 641 checked |
+| Speculation off | 417 ms | 0% | 0 of 236 checked |
+
+The delay is applied by `termaster delay-pipe` in both directions, so this run is local. The SSH
+numbers on a real Linux link are in [docs/input-prediction.md](docs/input-prediction.md).
 
 ## What it does
 
@@ -65,7 +83,9 @@ Method, all runs, and limits: [docs/input-prediction.md](docs/input-prediction.m
 ## Docs
 
 - [Speculative input prediction](docs/input-prediction.md): design, benchmarks, and limits.
+- [Side-by-side video](docs/videos/speculation-rtt250.mp4): how it was recorded, and
+  `scripts/compose-speculation-video.py`.
 
 ## License
 
-Not set yet.
+MIT. See [LICENSE](LICENSE).

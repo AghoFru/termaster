@@ -583,3 +583,36 @@ What the numbers show:
 - RetroArch Run-Ahead runs an emulator several frames ahead and reloads a saved state every
   frame, to remove the game's own input lag. It needs a cheap save and load of the whole
   state, as this engine needs a cheap `WorldState` copy.
+
+## Measurement 5: speculation on and off, side by side
+
+The video in [docs/videos/speculation-rtt250.mp4](videos/speculation-rtt250.mp4) compares two
+runs of the same client on the same key trace. Both runs use the same client and host code. The
+host runs with `--no-speculate` in the "off" run, so it plans no branches and sends only the
+states the client has confirmed.
+
+Reproduce it. Both arms come from one `bench-remote` run, so they share a trace:
+
+```bash
+termaster bench-remote --arms client,client-nospec --rtts 250 --scenes snake --seconds 20 \
+  --remote-bin "$PWD/target/release/termaster" --remote-dir WORK/remote --out WORK/out
+scripts/compose-speculation-video.py \
+  --left-frames WORK/out/clean-rtt250-snake-client-frames \
+  --left-log WORK/out/clean-rtt250-snake-client-log.json --left-label "Speculation on" \
+  --right-frames WORK/out/clean-rtt250-snake-client-nospec-frames \
+  --right-log WORK/out/clean-rtt250-snake-client-nospec-log.json --right-label "Speculation off" \
+  --rtt-ms 250 --out docs/videos/speculation-rtt250.mp4
+```
+
+Each run saves the frame it draws at every present (`--frames-dir`), so the video shows what
+the client actually displayed. The delay comes from `delay-pipe` in both directions, not netem.
+The two runs have separate clock origins, so the video aligns them on their first key.
+
+Result, one run, 20 s, 66 keys, Apple silicon:
+
+| Arm | Median key to drawn (ms) | p95 (ms) | Hit share | Wrong frames |
+|---|---|---|---|---|
+| Speculation on (`client`) | 2.3 | 6.2 | 100% | 0 of 641 |
+| Speculation off (`client-nospec`) | 417.0 | 1202.6 | 0% | 0 of 236 |
+
+An earlier 8 s run gave 1.6 ms and 287 ms, so the off arm varies more than the on arm.
