@@ -49,7 +49,9 @@ termaster export --scene snake --seconds 8 --video snake.gif
 The same key trace, 250 ms round trip, both runs through the same client and host. The left
 panel has speculative frames. The right panel does not. The host plans no branches in that run.
 
-[Watch the side-by-side video (22 s, MP4)](docs/videos/speculation-rtt250.mp4)
+![Side-by-side: speculation on (left) and off (right), 250 ms round trip](docs/images/speculation-rtt250.gif)
+
+[Full-quality video (22 s, MP4)](docs/videos/speculation-rtt250.mp4)
 
 | Run | Median key to screen | Keys shown from a predicted frame | Wrong frames |
 | --- | ---: | ---: | ---: |
