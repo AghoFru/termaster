@@ -1,100 +1,71 @@
 # termaster
 
-termaster is a terminal app that draws 3D scenes and a small 3D snake game. It renders the frames
-for the keys you are likely to press next, so a key that is predicted right shows at once.
-It can also run over SSH. A host renders predicted frames ahead of time, and a client next to
-your terminal shows the one that matches your key.
-
-## How it works
-
-The engine tracks the exact state of the scene: the camera, the animation tick, and the game.
-While you wait, worker threads render the states your next keys would produce. When a key
-arrives and a finished frame matches the new state, termaster shows that frame at once. When no
-frame matches, it renders the frame as usual. It never shows a frame for a state that is not the
-real state.
+termaster draws 3D scenes in the terminal and draws your next frame before you press the key.
+Over SSH, a host renders the frames your next keys would produce, and a client next to your
+terminal shows the one that matches.
 
 ## Install
 
 termaster is not on crates.io. Build it from a clone with Rust installed:
 
-```bash
+```sh
 git clone https://github.com/AghoFru/termaster
 cd termaster
 cargo install --path . --locked
 ```
 
-This installs the `termaster` command.
+Tested on macOS (Apple silicon) and Linux (x86_64). Video export needs `ffmpeg` on your path.
 
-## Usage
+## Quickstart
 
-Run the command from the root of the clone. The magnolia scene loads `assets/magnolia.obj`
-from the current directory. `termaster --help` lists every command.
+Run these from the root of the clone. The magnolia scene reads `assets/magnolia.obj` from the
+current directory.
 
-```bash
-termaster                    # torus field
-termaster --scene donut
-termaster --scene magnolia   # heavy scene, 390k triangles
-termaster --scene snake      # 3D snake game
-termaster export --scene snake --seconds 8 --video snake.gif   # render a video of the game
+```sh
+termaster --scene snake                # 3D snake game
+termaster --scene magnolia             # heavy scene, 390k triangles
+termaster --help                       # every command and flag
+```
+
+Remote play over SSH. Install termaster on the host too, and run the same version on both:
+
+```sh
+termaster client --scene snake -- ssh -tt user@host termaster serve
+```
+
+Render a video of the game:
+
+```sh
+termaster export --scene snake --seconds 8 --video snake.gif
 ```
 
 ![Snake game rendered by termaster export, with a scripted player](docs/images/snake-demo.gif)
 
-The scene name comes only from `--scene`. Scene names are not accepted as bare words.
+## What it does
 
-Keys: Left and Right turn the scene. Up and Down tilt it. `w` and `s` move it nearer and
-farther, and `a` and `d` move it sideways. Space pauses, and `q` quits. In the snake game, Left
-and Right (or `a` and `d`) turn the snake.
-
-Useful flags:
-
-- `--hud` shows the hit share and latency of the last keys.
-- `--no-predict` runs the plain engine, which renders each state when it arrives.
-- `--workers N` sets the number of speculative render threads. The default is the core count
-  minus 2, up to 6.
-
-## Remote play over SSH
-
-Install termaster on the host too. Then run the client on your machine, with the SSH command
-that starts the host:
-
-```bash
-termaster client --scene snake -- ssh -tt user@host termaster serve
-```
-
-The host and the client must run the same termaster version, because the client simulates the
-game to know the real state.
+- **Predicts your next key:** the engine renders the states your likely next keys produce and
+  shows one at once when your key matches. A miss renders the frame as usual.
+- **Checked for wrong frames:** in the remote benchmark, 0 of 6,978 checked frames differed from
+  a fresh render of the same state.
+- **Works over SSH:** the client keeps the game clock and shows the predicted frame locally.
+  Plain SSH waits for the host's frame.
+- **No ML:** the predictor counts how often each key follows the last one.
 
 ## Results
 
-These numbers come from [docs/input-prediction.md](docs/input-prediction.md), Measurement 4.
-The method is real OpenSSH over a loopback link with a fixed delay (netem), 20 seconds per arm,
-on Linux x86_64. The delay is the round trip (RTT). Latency is the time from the key press to
-the frame on the terminal's screen.
-
-Snake, clean link, median and 95th percentile latency (ms), and the share of keys shown from a
-predicted frame:
-
-| RTT | Plain SSH | termaster client | Keys shown from a predicted frame |
-| ---: | ---: | ---: | ---: |
-| 100 | 109.9 / 117.9 | 0.6 / 1.2 | 98% |
-| 250 | 261.8 / 269.8 | 0.8 / 1.3 | 97% |
+Snake over SSH on a clean link, 20 seconds per run, on Linux with a fixed round-trip delay:
+at 250 ms, the median key-to-screen time falls from 262 ms to 0.8 ms, and 97% of the keys that
+change the game show a predicted frame. The cost is 3 to 10 times the bytes of plain SSH in the
+snake game. At 500 ms, the client's 95th percentile is slower than plain SSH.
 
 ![Snake over SSH, key to screen latency by round trip](docs/images/snake-ssh-latency.png)
 
-The trade-offs are real:
+Method, all runs, and limits: [docs/input-prediction.md](docs/input-prediction.md).
 
-- The client sends about 3 to 10 times the bytes of plain SSH in the snake game. This matters on a
-  slow link.
-- At RTT 500 the client is slower than plain SSH on the clean link for the snake game (95th
-  percentile 1574.4 ms against 521.6 ms), and on every row with 5 ms jitter and 1% packet loss.
-- Wrong frames: 0 in 6,978 checked frames, and 0 desyncs.
-- Terminal benchmarks do not include GPU paint or display scan-out, which add about one display
-  refresh to every arm.
+## Docs
 
-Without SSH, the same idea in the local terminal cuts the median key-to-screen time on the heavy
-scene from 35.6 ms to 2.9 ms. That is `bench-e2e` in Measurement 2 of the same doc.
+- [Speculative input prediction](docs/input-prediction.md): design, benchmarks, and limits.
 
-## More
+## License
 
-- [docs/input-prediction.md](docs/input-prediction.md): the design, the benchmarks, and the limits.
+Not set yet.
