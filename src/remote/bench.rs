@@ -79,6 +79,9 @@ struct Args {
     remote_bin: String,
     remote_dir: PathBuf,
     netem_dev: Option<String>,
+    /// TCP window in KiB for the local pipe: one round trip carries this much, so the pipe
+    /// rate is the window over the round trip, as on a real SSH connection.
+    window_kib: Option<u64>,
     out: PathBuf,
     width: u16,
     height: u16,
@@ -159,6 +162,9 @@ fn parse(args: &[String]) -> color_eyre::Result<Args> {
         remote_bin: value("--remote-bin").ok_or_else(|| eyre!("--remote-bin is required"))?,
         remote_dir: PathBuf::from(value("--remote-dir").unwrap_or_else(|| ".".to_string())),
         netem_dev: value("--netem-dev"),
+        window_kib: value("--window-kib")
+            .map(|v| v.parse().map_err(|_| eyre!("bad --window-kib {v:?}")))
+            .transpose()?,
         out: PathBuf::from(value("--out").unwrap_or_else(|| "remote-out".to_string())),
         width: number("--width", 200)? as u16,
         height: number("--height", 56)? as u16,
@@ -193,30 +199,47 @@ fn set_link(
 
 /// The program and arguments that run `remote` on the host: over ssh, or locally by `sh`
 /// behind an app-layer delay of half the round trip each way.
+/// The pipe rate in KiB/s for a TCP window of `window_kib` over `rtt_ms`, or none.
+fn pipe_kbps(
+    window_kib: Option<u64>,
+    rtt_ms: u64,
+) -> Option<u64> {
+    return window_kib
+        .filter(|_| rtt_ms > 0)
+        .map(|kib| kib * 1000 / rtt_ms);
+}
+
 fn transport(
     args: &Args,
     remote: &str,
     tty: bool,
     rtt: u64,
 ) -> Vec<String> {
-    if args.ssh.is_empty() && tty {
-        // A tty cannot pass through the delay pipe, so a local tty run has no delay.
-        return vec!["sh".to_string(), "-c".to_string(), remote.to_string()];
-    }
     if args.ssh.is_empty() {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "termaster".to_string());
-        return vec![
-            exe,
-            "delay-pipe".to_string(),
+        // The plain app needs a tty, and a pipe would fail its raw mode, so its delay runs
+        // on a pty. The client's own pipes need no tty.
+        let pty = if tty {
+            vec!["--pty".to_string()]
+        } else {
+            Vec::new()
+        };
+        let mut command = vec![exe, "delay-pipe".to_string()];
+        command.extend(pty);
+        if let Some(kbps) = pipe_kbps(args.window_kib, rtt) {
+            command.extend(["--kbps".to_string(), kbps.to_string()]);
+        }
+        command.extend([
             "--ms".to_string(),
             (rtt / 2).to_string(),
             "--".to_string(),
             "sh".to_string(),
             "-c".to_string(),
             remote.to_string(),
-        ];
+        ]);
+        return command;
     }
     let mut command = args.ssh.clone();
     if tty {

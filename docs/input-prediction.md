@@ -616,3 +616,55 @@ Result, one run, 20 s, 66 keys, Apple silicon:
 | Speculation off (`client-nospec`) | 417.0 | 1202.6 | 0% | 0 of 236 |
 
 An earlier 8 s run gave 1.6 ms and 287 ms, so the off arm varies more than the on arm.
+
+## Measurement 5: local delay pipe, with and without a bottleneck
+
+This measurement uses `termaster delay-pipe` on the Mac, not netem. It applies the delay in
+both directions, so a round trip gets the full RTT. Medians of 3 runs, 20 s per run, snake,
+seed 1, 200x56 cells, release build, Apple M1 Ultra. Load averaged about 5 on 20 cores.
+
+"Unlimited" is the harness with no bandwidth cap. "Window 900 KiB" caps each direction at
+900 KiB/s, so the link is the bottleneck.
+
+| RTT ms | Pipe | Arm | Key to drawn p50 / p95 / p99 ms | Hit share | Link KB/s | Wrong frames |
+|---|---|---|---|---|---|---|
+| 250 | unlimited | client | 2.0 / 7.0 / 7.9 | 100% | 4303 | 0 of 1919 |
+| 250 | unlimited | plain | 258.5 / 265.1 / 266.6 | n/a | 322 | n/a |
+| 500 | unlimited | client | 1.3 / 3.2 / 137.8 | 95% | 10059 | 0 of 1859 |
+| 500 | unlimited | plain | 509.7 / 514.5 / 517.0 | n/a | 331 | n/a |
+| 250 | window 900 KiB | client | not measurable: 5 keys drawn per run, 193 of 198 never drawn | 2% | 3727 | 0 of 58 |
+| 500 | window 900 KiB | client | 137.2 on 3 drawn keys per run, 195 of 198 never drawn | 0% | 1839 | 0 of 17 |
+
+No desyncs in any run. The plain arm's median follows the RTT (258 ms at 250, 510 ms at 500),
+so the delay reaches the plain arm too. The earlier local plain arm had no delay, which is why
+its median was 2 ms. The harness fix is in this commit.
+
+What the numbers show:
+
+- Bytes: client frames average 2.5 to 2.6 KB, and about 99% of them are never shown. On the
+  unlimited pipe the host sends at its 6 MiB/s budget, so the client takes 13 to 30 times the
+  bytes of plain output in the snake game.
+- Bottleneck collapse: when the link has 900 KiB/s, the host sends faster than the link
+  carries. In one run 28,497 of 29,383 frames arrived after the client had moved past their
+  state. The host's flow-control estimate (`FlowControl::room`) was not used to limit sends.
+- Tested and not kept:
+  - A gate that limits speculative sends to the bytes not yet acked. It fixes the bottleneck
+    collapse at RTT 250 (window 900 KiB: 93% hits, p95 20.9 ms). It makes the unlimited pipe
+    worse at RTT 500 (p95 380 ms, hits 62%) and does not reduce bytes. Not kept.
+  - Deflate level 6 on the cell blob cuts bytes per frame by 15%. Host encode CPU was not
+    measured, so it is not adopted.
+  - A planar cell layout adds 13% bytes per frame. Not kept.
+  - A speculation budget of 2048 KiB/s halves the bytes at RTT 250 (94% hits) and drops to 26%
+    hits at RTT 500. A budget is a policy choice, so the default is unchanged.
+
+Limits that remain:
+
+- The byte ratio is 13 times here on the unlimited pipe. This measurement does not reduce it.
+- At RTT 500 on a link with a real bottleneck, the client is slower than plain SSH. The
+  window 900 KiB rows show it.
+- The Measurement 3 and 4 tables still describe the SSH runs on Linux, which this measurement
+  does not replace.
+
+To reproduce: `termaster bench-remote --rtts 250,500 --scenes snake --seconds 20 --seed 1`,
+and add `--window-kib 900` for the bottleneck rows. The exact command lines for each arm are
+in `src/remote/bench.rs`.

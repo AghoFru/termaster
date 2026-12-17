@@ -1,12 +1,31 @@
 # termaster
 
-termaster draws 3D scenes in the terminal and draws your next frame before you press the key.
-Over SSH, a host renders the frames your next keys would produce, and a client next to your
-terminal shows the one that matches.
+termaster draws 3D scenes in the terminal. Over SSH, the host renders the frames your next keys
+will produce, so a key can show on screen before the network round trip ends.
+
+![Speculation off and on at 250 ms round trip. A key press flashes KEY, and the panel shows key to screen time.](docs/images/speculation-rtt250.gif)
+
+[Full resolution video, 22 s (MP4)](docs/videos/speculation-rtt250.mp4)
+
+## Results at 250 ms round trip
+
+Snake game at 250 ms round trip. The delay is `termaster delay-pipe`, applied to both
+directions. Median of 3 runs, 20 s each, on the Mac. Speculation off is the plain engine's
+terminal output with no speculative frames, under the same delay.
+
+| Run | Median key to screen | p95 | p99 | Keys shown from a predicted frame | Wrong frames | Link KB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Speculation on | 2.0 ms | 7.0 ms | 7.9 ms | 100% | 0 of 1919 | 4303 |
+| Speculation off | 258.5 ms | 265.1 ms | 266.6 ms | 0% | n/a | 322 |
+
+Speculation on sends about 13 times the bytes of speculation off in this run. The video's right panel
+is the client with the host planning no branches, from an earlier run.
+
+Linux SSH numbers and the full method are in [docs/input-prediction.md](docs/input-prediction.md).
 
 ## Install
 
-termaster is not on crates.io. Build it from a clone with Rust installed:
+Install with Rust. termaster is not on crates.io.
 
 ```sh
 git clone https://github.com/AghoFru/termaster
@@ -14,78 +33,88 @@ cd termaster
 cargo install --path . --locked
 ```
 
-Tested on macOS (Apple silicon) and Linux (x86_64). Video export needs `ffmpeg` on your path.
+Video export needs `ffmpeg`.
 
 ## Quickstart
 
-Run these from the root of the clone. The magnolia scene reads `assets/magnolia.obj` from the
-current directory.
+Run these from the clone. The magnolia scene reads `assets/magnolia.obj` from the current
+directory.
 
 ```sh
-termaster --scene snake                # 3D snake game
-termaster --scene magnolia             # heavy scene, 390k triangles
-termaster --help                       # every command and flag
-```
-
-Play on a host over SSH. Install termaster on the host too, and run the same version on both:
-
-```sh
-termaster connect user@host --scene snake
-```
-
-`connect` runs `ssh -tt HOST termaster serve` as the transport. Use `--remote-bin PATH` if the
-host's binary is not on its `PATH`.
-
-Render a video of the game:
-
-```sh
+termaster --scene snake                     # play snake
+termaster --scene magnolia                  # heavy scene, 390k triangles
+termaster connect user@host --scene snake   # play on a host over SSH
 termaster export --scene snake --seconds 8 --video snake.gif
 ```
 
-![Snake game rendered by termaster export, with a scripted player](docs/images/snake-demo.gif)
+For `connect`, install termaster on the host too. Use `--remote-bin PATH` if its binary is not
+on the `PATH`. `termaster --help` lists every command and flag.
 
-## Speculation on and off
+## Play snake
 
-The same key trace, 250 ms round trip, both runs through the same client and host. The left
-panel has speculative frames. The right panel does not. The host plans no branches in that run.
+| Key | Action |
+| --- | --- |
+| Left, Right (or a, d) | Turn the snake |
+| Space | Pause or resume |
+| q | Quit |
 
-![Side-by-side: speculation on (left) and off (right), 250 ms round trip](docs/images/speculation-rtt250.gif)
+The snake eats the food and grows. Running into itself restarts the game. The game code is in
+[src/game/snake.rs](src/game/snake.rs).
 
-[Full-quality video (22 s, MP4)](docs/videos/speculation-rtt250.mp4)
+## Write your own 3D scene
 
-| Run | Median key to screen | Keys shown from a predicted frame | Wrong frames |
-| --- | ---: | ---: | ---: |
-| Speculation on | 2.3 ms | 100% | 0 of 641 checked |
-| Speculation off | 417 ms | 0% | 0 of 236 checked |
+Add termaster as a path or git dependency. This code spins a torus. The full example, with a
+second object, is [examples/minimal_scene.rs](examples/minimal_scene.rs).
 
-The delay is applied by `termaster delay-pipe` in both directions, so this run is local. The SSH
-numbers on a real Linux link are in [docs/input-prediction.md](docs/input-prediction.md).
+```rust
+use std::f32::consts::PI;
+use termaster::Scene;
+use termaster::geometry::TriangleRenderMode;
+use termaster::groups::GroupTransform;
+use termaster::scene::{SceneGroup, SceneLight, Shape};
+use termaster::world::WorldPos;
+
+fn main() -> color_eyre::Result<()> {
+    let torus = Shape::Torus {
+        center: WorldPos::new(0.0, 0.0, 1.5),
+        major_segments: 24,
+        minor_segments: 12,
+        major_radius: 0.5,
+        minor_radius: 0.18,
+        triangle_render_mode: TriangleRenderMode::Fill,
+    };
+    let spin = GroupTransform::rotate_y_translate(PI / 90.0, WorldPos::new(0.0, 0.0, 0.0));
+    let light = SceneLight::Directional {
+        direction: WorldPos::new(-0.3, -0.8, 0.5),
+        intensity: 0.9,
+    };
+    let scene = Scene {
+        groups: vec![SceneGroup { transform: spin, objects: vec![torus] }],
+        lights: vec![light],
+        caption: None,
+    };
+    return termaster::run(scene);
+}
+```
+
+Run the full example with `cargo run --release --example minimal_scene`. A custom scene plays
+with the same renderer. Speculation for your own game logic is not public yet. Only the
+built-in scenes and the snake game use it.
 
 ## What it does
 
-- **Predicts your next key:** the engine renders the states your likely next keys produce and
-  shows one at once when your key matches. A miss renders the frame as usual.
-- **Checked for wrong frames:** in the remote benchmark, 0 of 6,978 checked frames differed from
-  a fresh render of the same state.
-- **Works over SSH:** the client keeps the game clock and shows the predicted frame locally.
+- **Predicts your next key.** The engine renders the states your likely next keys produce. When
+  your key matches, it shows that frame at once. A miss renders the frame as usual.
+- **Never shows a wrong frame.** Every shown frame matches a fresh render of the same state. The
+  tests and the remote benchmark check this.
+- **Works over SSH.** The client keeps the game clock and shows the predicted frame locally.
   Plain SSH waits for the host's frame.
-- **No ML:** the predictor counts how often each key follows the last one.
-
-## Results
-
-Snake over SSH on a clean link, 20 seconds per run, on Linux with a fixed round-trip delay:
-at 250 ms, the median key-to-screen time falls from 262 ms to 0.8 ms, and 97% of the keys that
-change the game show a predicted frame. The cost is 3 to 10 times the bytes of plain SSH in the
-snake game. At 500 ms, the client's 95th percentile is slower than plain SSH.
-
-![Snake over SSH, key to screen latency by round trip](docs/images/snake-ssh-latency.png)
-
-Method, all runs, and limits: [docs/input-prediction.md](docs/input-prediction.md).
+- **Counts, not ML.** The predictor counts how often each key follows the last one.
 
 ## Docs
 
 - [Speculative input prediction](docs/input-prediction.md): design, benchmarks, and limits.
-- [Side-by-side video](docs/videos/speculation-rtt250.mp4): how it was recorded, and
+- [Side-by-side video](docs/videos/speculation-rtt250.mp4): made by
   `scripts/compose-speculation-video.py`.
 
 ## License

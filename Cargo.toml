@@ -19,7 +19,7 @@ serde_json="1,1.0.149"
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = "s"
+opt-level = 3
 strip = true
 
 # The codebase uses explicit returns and wide SIMD rasterizer signatures on purpose.
